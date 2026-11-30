@@ -13,14 +13,15 @@ import os
 import secrets
 import time
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urlencode
 
 import httpx
-from fastapi import APIRouter, Depends, Header, HTTPException, Request
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from fastapi.responses import RedirectResponse
 from sqlalchemy import delete, select
 
-from db import PlaylistTrack, Profile, SessionLocal, SpotifySnapshot
+from db import ArtistImage, PlaylistTrack, Profile, SessionLocal, SpotifySnapshot
 
 router = APIRouter(prefix="/api/spotify")
 
@@ -125,6 +126,95 @@ def _fake_get(path: str, params: dict) -> dict:
     raise SpotifyError(f"Fake Spotify has no data for {path}")
 
 
+# ---------- Artist photos (app-only token, no user login needed) ----------
+_app_token: tuple[str, float] | None = None  # (token, expiry)
+MAX_IMAGE_NAMES = 40
+
+
+def app_token() -> str | None:
+    """Client-credentials token for public catalog lookups. Cached until shortly before it expires."""
+    global _app_token
+    creds = _creds()
+    if not creds or fake_mode():
+        return None
+    if _app_token and _app_token[1] > time.time():
+        return _app_token[0]
+    auth = base64.b64encode(f"{creds[0]}:{creds[1]}".encode()).decode()
+    try:
+        r = httpx.post(TOKEN_URL, timeout=10, headers={"Authorization": f"Basic {auth}"},
+                       data={"grant_type": "client_credentials"})
+    except httpx.HTTPError:
+        return None
+    if r.status_code != 200:
+        return None
+    body = r.json()
+    _app_token = (body["access_token"], time.time() + body.get("expires_in", 3600) - 60)
+    return _app_token[0]
+
+
+def search_artist_image(token: str, name: str) -> tuple[bool, str | None]:
+    """(ok, url). ok=False means the request failed, so the miss isn't cached."""
+    try:
+        r = httpx.get(f"{API}/search", timeout=10, headers={"Authorization": f"Bearer {token}"},
+                      params={"q": name, "type": "artist", "limit": 5})
+    except httpx.HTTPError:
+        return False, None
+    if r.status_code != 200:
+        return False, None
+    items = [a for a in r.json().get("artists", {}).get("items", []) if a]
+    match = next((a for a in items if a.get("name", "").casefold() == name.casefold()), None)
+    if not match:
+        return True, None  # don't guess: a near-miss would show the wrong person
+    imgs = sorted(match.get("images") or [], key=lambda i: i.get("width") or 0)
+    pick = next((i for i in imgs if (i.get("width") or 0) >= 160), imgs[-1] if imgs else None)
+    return True, pick["url"] if pick else None
+
+
+DEEZER_SEARCH = "https://api.deezer.com/search/artist"
+
+
+def deezer_artist_image(name: str) -> tuple[bool, str | None]:
+    """Fallback photo source: Deezer's public search needs no key and works in demo mode too."""
+    try:
+        r = httpx.get(DEEZER_SEARCH, timeout=10, params={"q": name, "limit": 5})
+    except httpx.HTTPError:
+        return False, None
+    if r.status_code != 200 or "error" in r.json():
+        return False, None
+    items = r.json().get("data") or []
+    match = next((a for a in items if a.get("name", "").casefold() == name.casefold()), None)
+    url = (match or {}).get("picture_medium") or ""
+    # Deezer serves a generic silhouette for artists without a photo; its path has an empty hash.
+    return True, url if url and "/artist//" not in url else None
+
+
+def find_artist_image(token: str | None, name: str) -> tuple[bool, str | None]:
+    ok, url = search_artist_image(token, name) if token else (True, None)
+    if url:
+        return True, url
+    ok2, url = deezer_artist_image(name)
+    return ok and ok2, url
+
+
+def artist_images(s, names: list[str]) -> dict[str, str | None]:
+    names = list(dict.fromkeys(n for n in names if n))[:MAX_IMAGE_NAMES]
+    if not names:
+        return {}
+    # url "" = checked every source, nothing found. None rows predate the Deezer fallback, so retry them.
+    out = {r.artist: r.url for r in s.scalars(select(ArtistImage).where(ArtistImage.artist.in_(names)))
+           if r.url is not None}
+    misses = [n for n in names if n not in out]
+    if misses:
+        token = app_token()
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            for name, (ok, url) in zip(misses, pool.map(lambda n: find_artist_image(token, n), misses)):
+                if ok:
+                    out[name] = url or ""
+                    s.merge(ArtistImage(artist=name, url=url or ""))
+        s.commit()
+    return {n: out.get(n) or None for n in names}
+
+
 # ---------- Snapshot ----------
 def _track(t: dict) -> dict:
     album = t.get("album") or {}
@@ -220,11 +310,22 @@ def callback(state: str = "", code: str = "", error: str = "", s=Depends(db)):
     except httpx.HTTPError:
         return RedirectResponse("/?" + urlencode({"spotify_error": "Couldn't reach Spotify. Try again."}), status_code=303)
     s.merge(SpotifySnapshot(profile_id=pid, data=json.dumps(snapshot)))
+    for top in snapshot["top"].values():  # the snapshot already has artist photos; seed the shared cache
+        for a in top["artists"]:
+            if a.get("image"):
+                s.merge(ArtistImage(artist=a["artist"], url=a["image"]))
     if playlist_tracks:  # same table the export fills; a later export upload replaces these
         s.execute(delete(PlaylistTrack).where(PlaylistTrack.profile_id == pid))
         s.add_all(PlaylistTrack(profile_id=pid, **t) for t in playlist_tracks)
     s.commit()
     return RedirectResponse("/home?spotify=connected", status_code=303)
+
+
+@router.get("/artist-images")
+def images(names: list[str] = Query(default=[]), x_profile_key: str = Header(...), s=Depends(db)):
+    if not s.scalar(select(Profile.id).where(Profile.secret == x_profile_key)):
+        raise HTTPException(401, "Unknown profile key")
+    return artist_images(s, names)
 
 
 @router.get("/quick")

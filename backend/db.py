@@ -92,6 +92,13 @@ class ArtistTopTracks(Base):
     tracks = Column(Text, default="")  # "|"-separated, best first; "" = Last.fm has none
 
 
+class ArtistImage(Base):
+    """Shared cache of artist photos from Spotify search, matched by name. url None = Spotify had no match."""
+    __tablename__ = "artist_images"
+    artist = Column(String(300), primary_key=True)
+    url = Column(String(500))
+
+
 class TrackInfo(Base):
     __tablename__ = "track_info"
     key = Column(String(620), primary_key=True)  # "artist\ttrack"

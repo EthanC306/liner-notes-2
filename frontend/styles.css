@@ -306,3 +306,15 @@ td.rank { font-family: var(--mono); color: var(--ink-2); width: 2.5rem; }
   box-shadow: 0 10px 30px rgb(0 0 0 / .12); }
 .locked-msg h2 { margin: 2px 0 8px; }
 .locked-msg p { margin: 0 0 10px; }
+
+/* Artist photos: initials placeholder, swapped for a Spotify photo when one loads */
+.avatar { position: relative; flex: none; display: inline-grid; place-items: center; width: 44px; height: 44px;
+  border-radius: 50%; overflow: hidden; background: color-mix(in srgb, var(--av) 22%, var(--paper-2));
+  color: var(--av); border: 1px solid color-mix(in srgb, var(--av) 45%, transparent);
+  font: 600 .95rem/1 var(--mono); letter-spacing: .02em; user-select: none; }
+.avatar.lg { width: 64px; height: 64px; font-size: 1.25rem; margin: 6px 0 4px; }
+.avatar img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; opacity: 0; transition: opacity .3s; }
+.avatar.has-img img { opacity: 1; }
+.artist-head { display: flex; align-items: center; gap: 12px; margin-bottom: 6px; }
+.artist-head h3 { margin: 0; overflow-wrap: anywhere; }
+@media (prefers-reduced-motion: reduce) { .avatar img { transition: none; } }

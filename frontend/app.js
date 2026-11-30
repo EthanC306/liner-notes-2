@@ -32,6 +32,12 @@ async function fetchApi(path, opts = {}) {
   const headers = { ...(opts.headers || {}) };
   if (key) headers["X-Profile-Key"] = key;
   const res = await fetch(path, { ...opts, headers });
+  // A saved key the server doesn't recognize (e.g. a fresh database) can't recover: sign out cleanly.
+  // Callers that check the key themselves pass `probe: true` and handle the failure.
+  if (res.status === 401 && key && headers["X-Profile-Key"] === key && !opts.probe) {
+    logout("Your session isn't valid on this server anymore. Please log in again.");
+    throw new Error("Session expired");
+  }
   if (!res.ok) {
     let detail = res.statusText;
     try { detail = (await res.json()).detail || detail; } catch {}
@@ -88,7 +94,7 @@ async function openDemo() {
   try { demoKey = localStorage.getItem(DEMO_STORE); } catch {}
   if (demoKey) {
     setKey(demoKey);
-    try { await api("/api/me"); return start(); } catch { setKey(null); }
+    try { await api("/api/me", { probe: true }); return start(); } catch { setKey(null); }
   }
   status("Loading the demo listener…");
   try {
@@ -280,11 +286,11 @@ function initAuth() {
   refreshCorner();
 }
 
-function logout() {
+function logout(msg) {
   setKey(null); setAccount(null); cache.clear();
   history.pushState(null, "", "/");
   showLanding();
-  toast("Logged out.");
+  toast(typeof msg === "string" ? msg : "Logged out.");
 }
 
 // ---------- Pages and URLs ----------
@@ -358,7 +364,7 @@ const isLocked = (pageId) => quickMode && !QUICK_PAGES.has(pageId);
 // Load the profile once per key: header text and the filter options.
 async function boot() {
   let me;
-  try { me = await api("/api/me"); } catch { setKey(null); history.replaceState(null, "", "/"); showLanding(); return false; }
+  try { me = await api("/api/me", { probe: true }); } catch { setKey(null); history.replaceState(null, "", "/"); showLanding(); return false; }
   let demoKey = null;
   try { demoKey = localStorage.getItem(DEMO_STORE); } catch {}
   $("#signup-btn").hidden = !demoKey || demoKey !== key;
@@ -554,15 +560,47 @@ function peakHour({ grid }) {
   return `${days[d]} around ${h}:00`;
 }
 
+// ---------- Artist photos ----------
+// avatar() renders an initials placeholder right away; fillAvatars() swaps in Spotify photos once they arrive.
+function avatar(name, size = "") {
+  const initials = String(name).split(/\s+/).filter((w) => /[\p{L}\p{N}]/u.test(w)).slice(0, 2)
+    .map((w) => [...w.replace(/^[^\p{L}\p{N}]+/u, "")][0] || "").join("").toUpperCase() || "♪";
+  let h = 0; for (const ch of String(name)) h = (h * 31 + ch.codePointAt(0)) >>> 0;
+  return `<span class="avatar ${size}" data-artist="${esc(name)}" style="--av:var(--c${h % 6 + 1})" aria-hidden="true">${esc(initials)}</span>`;
+}
+
+async function fillAvatars(root) {
+  const els = [...root.querySelectorAll(".avatar[data-artist]:not([data-filled])")];
+  const names = [...new Set(els.map((el) => el.dataset.artist))];
+  if (!names.length) return;
+  els.forEach((el) => (el.dataset.filled = "1"));
+  let urls = {};
+  try {
+    const q = new URLSearchParams(); names.slice(0, 40).forEach((n) => q.append("names", n));
+    urls = await api(`/api/spotify/artist-images?${q}`);
+  } catch { return; }  // placeholders stay; photos are decoration
+  for (const el of els) {
+    const url = urls[el.dataset.artist];
+    if (!url) continue;
+    const img = new Image();
+    img.alt = ""; img.loading = "lazy"; img.referrerPolicy = "no-referrer";
+    img.onload = () => el.classList.add("has-img");
+    img.onerror = () => img.remove();
+    img.src = url;
+    el.appendChild(img);
+  }
+}
+
 // A card on Home that fills itself in when its data arrives and links into its section.
 function homeCard(v, id, { kicker, href }, load) {
   const card = v.querySelector(`[data-card="${id}"]`);
   card.innerHTML = `<p class="kicker">${esc(kicker)}</p><div class="skel skel-line" style="width:70%"></div>
     <div class="skel skel-line" style="width:45%"></div>`;
   card.href = href;
-  load().then(({ title, sub, cta }) => {
-    card.innerHTML = `<p class="kicker">${esc(kicker)}</p><h3>${esc(title)}</h3>
+  load().then(({ title, sub, cta, artist }) => {
+    card.innerHTML = `<p class="kicker">${esc(kicker)}</p>${artist ? avatar(artist, "lg") : ""}<h3>${esc(title)}</h3>
       ${sub ? `<p class="muted">${esc(sub)}</p>` : ""}<span class="home-cta">${esc(cta)} →</span>`;
+    if (artist) fillAvatars(card);
   }).catch(() => {
     card.innerHTML = `<p class="kicker">${esc(kicker)}</p><p class="muted">Couldn't load this one.</p><span class="home-cta">Open →</span>`;
   });
@@ -590,22 +628,22 @@ const VIEWS = {
     const topYear = api(`/api/stats/top?start=${year}&end=${year}`);
     homeCard(v, "artist", { kicker: `Top artist of ${year}`, href: "/stats/top" }, async () => {
       const a = (await topYear).artists[0];
-      return a ? { title: a.artist, sub: `${fmt(a.minutes)} minutes · ${fmt(a.plays)} plays`, cta: "See your top artists" }
+      return a ? { title: a.artist, artist: a.artist, sub: `${fmt(a.minutes)} minutes · ${fmt(a.plays)} plays`, cta: "See your top artists" }
                : { title: "Nothing yet", cta: "See your top artists" };
     });
     homeCard(v, "song", { kicker: `Most-played song of ${year}`, href: "/stats/top" }, async () => {
       const t = (await topYear).tracks[0];
-      return t ? { title: t.track, sub: `${t.artist} · ${fmt(t.plays)} plays`, cta: "See your top songs" }
+      return t ? { title: t.track, artist: t.artist, sub: `${t.artist} · ${fmt(t.plays)} plays`, cta: "See your top songs" }
                : { title: "Nothing yet", cta: "See your top songs" };
     });
     homeCard(v, "ghost", { kicker: "Biggest ghost", href: "/habits/ghosts" }, async () => {
       const g = (await api("/api/stats/ghosts"))[0];
-      return g ? { title: g.artist, sub: `${fmt(g.plays)} plays, then ${ghostGone(g)}`, cta: "Meet your ghosts" }
+      return g ? { title: g.artist, artist: g.artist, sub: `${fmt(g.plays)} plays, then ${ghostGone(g)}`, cta: "Meet your ghosts" }
                : { title: "No ghosts", sub: "You haven't dropped anyone you used to love.", cta: "Open Ghosts" };
     });
     homeCard(v, "next", { kicker: "Try next", href: "/explore/discover" }, async () => {
       const c = (await api("/api/recommendations?ai=false")).items[0];
-      return c ? { title: c.artist, sub: c.because?.length ? `Because you play ${c.because.slice(0, 2).join(" and ")}` : "", cta: "More to discover" }
+      return c ? { title: c.artist, artist: c.artist, sub: c.because?.length ? `Because you play ${c.because.slice(0, 2).join(" and ")}` : "", cta: "More to discover" }
                : { title: "Still looking", sub: "Similar-artist data is still being looked up.", cta: "Open Discover" };
     });
     homeCard(v, "mixtape", { kicker: "Rediscovery mixtape", href: "/explore/mixtape" }, async () => (
@@ -659,8 +697,9 @@ const VIEWS = {
       <p class="muted">Artists you played a lot who've barely come up in your last 6 months.</p>
       <div class="toolbar"><button class="btn primary" id="ghost-pl">Build a playlist of your ghosts</button></div>
       ${g.length ? `<div class="grid">${g.map((x) => `<article class="ghost"><p class="gone">${x.recent_plays ? `only ${fmt(x.recent_plays)} play${x.recent_plays > 1 ? "s" : ""} in 6 months` : `gone ${fmt(x.days_gone)} days`}</p>
-        <h3>${esc(x.artist)}</h3><p class="sub">${fmt(x.plays)} plays · peaked ${x.peak_month} (${x.peak_plays} plays)<br>last played ${x.last_played}</p></article>`).join("")}</div>`
+        <div class="artist-head">${avatar(x.artist)}<h3>${esc(x.artist)}</h3></div><p class="sub">${fmt(x.plays)} plays · peaked ${x.peak_month} (${x.peak_plays} plays)<br>last played ${x.last_played}</p></article>`).join("")}</div>`
         : empty("No ghosts. You're loyal.")}`;
+    fillAvatars(v);
     $("#ghost-pl").addEventListener("click", async () => exportTracks(await api("/api/actions/ghost-playlist"), "ghosts-playlist.txt"));
   },
 
@@ -741,10 +780,11 @@ const VIEWS = {
     const r = await api("/api/recommendations");
     v.innerHTML = `<p class="kicker">Discover</p><h2>Who to try next</h2>
       <p class="muted">${r.ai ? "Ranked and explained by the local AI, which can only pick from real similar-artist data." : "Ranked by similarity to what you play now. (The local AI is off, so no written explanations.)"}</p>
-      ${r.items.length ? `<div class="grid">${r.items.map((c) => `<article class="ghost"><h3>${esc(c.artist)}</h3>
+      ${r.items.length ? `<div class="grid">${r.items.map((c) => `<article class="ghost"><div class="artist-head">${avatar(c.artist)}<h3>${esc(c.artist)}</h3></div>
         <p>${esc(c.why)}</p>${c.tracks?.length ? `<p class="sub">Start with: ${c.tracks.map(esc).join(" · ")}</p>` : ""}
         <p><a href="https://open.spotify.com/search/${encodeURIComponent(c.artist)}" target="_blank" rel="noopener">Open in Spotify ↗</a></p></article>`).join("")}</div>`
         : empty("No recommendations yet. Similar-artist data is still being looked up, or LASTFM_API_KEY isn't set.")}`;
+    fillAvatars(v);
   },
 
   async compare(v) {

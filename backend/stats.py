@@ -77,18 +77,29 @@ def top_artists(s, pid, f, by="minutes", limit=50):
              "genres": genres.get(a, [])[:3]} for a, n, m, first in rows]
 
 
-def timeline(s, pid, f, n_artists=6):
+def timeline(s, pid, f, per_month=5, ranked=10):
+    """Minutes per month across every artist. Anyone who makes a month's top `per_month` gets a line, so short
+    spikes show up; `ranking` holds each month's top `ranked` artists from all of them, biggest first."""
     w = f.where(s, pid)
-    top = [a for (a,) in s.execute(select(Play.artist).where(w).group_by(Play.artist)
-                                    .order_by(minutes.desc()).limit(n_artists))]
     months = [m for (m,) in s.execute(select(Play.month).where(w).distinct().order_by(Play.month))]
-    series = {a: dict.fromkeys(months, 0) for a in top}
-    for a, m, mins in s.execute(select(Play.artist, Play.month, minutes)
-                                .where(w, Play.artist.in_(top)).group_by(Play.artist, Play.month)):
-        series[a][m] = round(mins)
-    total = {m: round(v) for m, v in s.execute(select(Play.month, minutes).where(w).group_by(Play.month))}
-    return {"months": months, "total": [total.get(m, 0) for m in months],
-            "series": [{"artist": a, "data": list(series[a].values())} for a in top]}
+    by_month = defaultdict(list)
+    for a, m, mins in s.execute(select(Play.artist, Play.month, minutes).where(w).group_by(Play.artist, Play.month)):
+        by_month[m].append((round(mins), a))
+    for rows in by_month.values():
+        rows.sort(key=lambda r: (-r[0], r[1]))
+    peak = {}  # artist -> best minutes in a month where they ranked top `per_month`
+    for rows in by_month.values():
+        for mins, a in rows[:per_month]:
+            peak[a] = max(peak.get(a, 0), mins)
+    lined = sorted(peak, key=peak.get, reverse=True)
+    series = {a: dict.fromkeys(months, 0) for a in lined}
+    for m, rows in by_month.items():
+        for mins, a in rows:
+            if a in series:
+                series[a][m] = mins
+    return {"months": months, "total": [sum(r[0] for r in by_month[m]) for m in months],
+            "ranking": [[{"artist": a, "minutes": mins} for mins, a in by_month[m][:ranked]] for m in months],
+            "series": [{"artist": a, "data": list(series[a].values())} for a in lined]}
 
 
 def clock(s, pid, f):
@@ -212,6 +223,38 @@ def count_vs_love(s, pid, f):
     loved.sort(key=lambda r: (-len(r["playlists"]), -r["plays"]))
     tolerated.sort(key=lambda r: -r["skip_rate"] * r["plays"])
     return {"loved_rarely": loved[:30], "played_not_loved": tolerated[:30]}
+
+
+REPEAT_GAP = timedelta(days=2)  # plays of one song this close together are one stretch
+REPEAT_MIN = 8  # plays a stretch needs to count as being stuck on repeat
+
+
+def repeats(s, pid, f, limit=40):
+    """Songs you were stuck on: runs of one track where each play is within REPEAT_GAP of the last.
+
+    A song can have several phases if you came back to it later. Biggest phases first."""
+    rows = s.execute(select(Play.track, Play.artist, Play.played_at).where(f.where(s, pid))
+                     .order_by(Play.artist, Play.track, Play.played_at))
+    phases, run, key = [], [], None
+
+    def close():
+        if len(run) >= REPEAT_MIN:
+            days = Counter(t.date() for t in run)
+            peak_day, peak_plays = max(days.items(), key=lambda d: (d[1], d[0]))
+            phases.append({"track": key[0], "artist": key[1], "plays": len(run),
+                           "start": run[0].date().isoformat(), "end": run[-1].date().isoformat(),
+                           "days": (run[-1].date() - run[0].date()).days + 1, "active_days": len(days),
+                           "peak_day": peak_day.isoformat(), "peak_day_plays": peak_plays})
+
+    for track, artist, at in rows:
+        if (track, artist) != key or at - run[-1] > REPEAT_GAP:
+            close()
+            run, key = [], (track, artist)
+        run.append(at)
+    close()
+    # Most plays first; a tighter stretch wins a tie.
+    phases.sort(key=lambda p: (-p["plays"], p["days"]))
+    return phases[:limit]
 
 
 def skips(s, pid, f):

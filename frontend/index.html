@@ -24,10 +24,24 @@
     <div class="landing-inner">
       <p class="lede">The story of your listening: your eras, the artists you ghosted, the songs you skip but never delete.</p>
 
-      <!-- Logged out: demo + what the app is -->
+      <!-- Logged out: the two ways in + what the app is -->
       <div id="home-public">
-      <button class="btn primary demo-hero" id="demo-btn" type="button">Try our demo</button>
-      <p class="status" id="landing-status" role="status"></p>
+      <div class="start-paths">
+        <section class="card start-path">
+          <p class="tag">Quick look with Spotify</p>
+          <h2>Connect Spotify</h2>
+          <p class="muted">Log in with Spotify and see your top songs, artists, genres and decades in about a minute. No separate sign-up.</p>
+          <button class="btn primary" id="start-spotify" type="button">Connect Spotify</button>
+        </section>
+        <section class="card start-path">
+          <p class="tag">Full deep dive with your export</p>
+          <h2>Upload your export</h2>
+          <p class="muted">Your whole streaming history: ghosts, skips, your listening clock and more.
+            No account needed. Make one afterwards to save it.</p>
+          <input type="file" id="guest-files" multiple accept=".zip,.json" hidden>
+          <button class="btn primary" id="start-upload" type="button">Upload your export</button>
+        </section>
+      </div>
 
 
       <section class="howto about">
@@ -141,6 +155,10 @@
       <p class="auth-error" id="auth-error" role="alert"></p>
       <button class="btn primary" id="auth-submit" type="submit">Sign up</button>
     </form>
+    <div class="auth-alt" data-for="login">
+      <p class="or-divider"><span>or</span></p>
+      <button class="btn spotify-btn" id="auth-spotify" type="button">Log in with Spotify</button>
+    </div>
     <p class="auth-links">
       <a href="#" data-mode="forgot" data-for="login">Forgot password?</a>
       <span data-for="login">No account? <a href="#" data-mode="signup">Sign up</a></span>

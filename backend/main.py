@@ -1,9 +1,16 @@
 """Liner Notes API. Run: uvicorn main:app --reload  (from backend/)."""
-import json
-import secrets
 from pathlib import Path
 
-from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
+from dotenv import load_dotenv
+
+# Read the repo's .env when run directly with uvicorn. Must come before the imports below: db.py reads DATABASE_URL
+# at import time. Real environment variables (e.g. from Docker Compose) win over the file.
+load_dotenv(Path(__file__).resolve().parent.parent / ".env")
+
+import json
+import secrets
+
+from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, Header, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -16,7 +23,8 @@ import enrich
 import recommend
 import spotify
 import stats
-from db import (Account, LocalTag, Mixtape, Play, PlaylistTrack, Profile, SessionLocal, SpotifySnapshot, engine,
+from config import DEMO_FRIEND, DEMO_KEYS, DEMO_LISTENER
+from db import (Account, SpotifyLogin, LocalTag, Mixtape, Play, PlaylistTrack, Profile, SessionLocal, SpotifySnapshot, engine,
                 init_db)
 from parser import ExportError, parse_export
 
@@ -107,8 +115,6 @@ def _ingest(s, background, blobs, name, p=None, secret=None):
 
 
 # Every visitor shares one demo listener and one demo friend, loaded once, instead of a fresh copy per click.
-DEMO_LISTENER, DEMO_FRIEND = "demo-listener", "demo-friend"
-DEMO_KEYS = {DEMO_LISTENER, DEMO_FRIEND}
 
 
 def _demo_profile(s, background, path, name, secret):
@@ -147,7 +153,8 @@ def me(p=Depends(profile), s=Depends(db)):
     a = s.scalar(select(Account).where(Account.profile_id == p.id))
     has_plays = s.scalar(select(Play.id).where(Play.profile_id == p.id).limit(1)) is not None
     quick = s.get(SpotifySnapshot, p.id) is not None
-    return {"name": p.name, "extended": p.has_extended, "email": a.email if a else None,
+    spotify_login = s.scalar(select(SpotifyLogin.spotify_id).where(SpotifyLogin.profile_id == p.id)) is not None
+    return {"name": p.name, "extended": p.has_extended, "email": a.email if a else None, "spotify_login": spotify_login,
             "has_plays": has_plays, "spotify": quick}
 
 
@@ -161,7 +168,7 @@ def delete_me(p=Depends(profile), s=Depends(db)):
 
 
 def _delete_profile(s, pid):
-    for model in (Account, SpotifySnapshot, Play, PlaylistTrack, LocalTag, Mixtape):
+    for model in (Account, SpotifyLogin, SpotifySnapshot, Play, PlaylistTrack, LocalTag, Mixtape):
         s.execute(delete(model).where(model.profile_id == pid))
     s.execute(delete(Profile).where(Profile.id == pid))
 
@@ -181,6 +188,7 @@ stat_route("decades", stats.decades)
 stat_route("genres", stats.genres)
 stat_route("love", stats.count_vs_love)
 stat_route("skips", stats.skips)
+stat_route("repeats", stats.repeats)
 
 
 @app.get("/api/stats/top")
@@ -211,8 +219,10 @@ def export_tracks(body: TrackList):
 
 
 @app.get("/api/recommendations")
-def recommendations(ai: bool = True, p=Depends(profile), s=Depends(db)):
-    return recommend.recommend(s, p.id, ai)
+def recommendations(ai: bool = True, seed: list[str] = Query(default=[]), genre: str | None = None,
+                    p=Depends(profile), s=Depends(db)):
+    """`seed`: artists to find more like (repeatable). `genre`: base picks on your artists in that genre."""
+    return recommend.recommend(s, p.id, ai, seeds=[x for x in seed if x.strip()][:12], genre=genre or None)
 
 
 @app.get("/api/summary")

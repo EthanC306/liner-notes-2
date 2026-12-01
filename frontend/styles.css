@@ -163,9 +163,14 @@ td.rank { font-family: var(--mono); color: var(--ink-2); width: 2.5rem; }
 .plain li { padding: 6px 0; }
 .shared { margin: 0 auto; }
 
-/* Landing: big demo call to action */
-.demo-hero { display: block; width: 100%; font-family: var(--serif); font-size: clamp(2rem, 7vw, 3.4rem);
-  font-weight: 900; letter-spacing: -.02em; padding: .45em .6em; margin: 8px 0 4px; }
+/* Landing: the two ways in, side by side */
+.start-paths { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 16px; margin: 8px 0 4px; }
+.start-path { display: flex; flex-direction: column; gap: 8px; }
+.start-path h2 { font-size: 1.35rem; margin: 0; }
+.start-path p { margin: 0; }
+.start-path .btn { margin-top: auto; align-self: start; }
+.tag { align-self: start; font-family: var(--mono); font-size: .68rem; text-transform: uppercase; letter-spacing: .08em;
+  color: var(--accent); border: 1px solid currentColor; border-radius: 999px; padding: 3px 9px; }
 
 /* Demo: sign-up button, top right of the masthead */
 #signup-btn[hidden] { display: none; }
@@ -195,6 +200,9 @@ td.rank { font-family: var(--mono); color: var(--ink-2); width: 2.5rem; }
 .auth-hint { font-size: .8rem; margin: -4px 0 0; }
 .auth-error { color: var(--c4); font-family: var(--mono); font-size: .8rem; min-height: 1em; margin: 0; }
 .auth-error:empty { display: none; }
+.auth-alt { display: grid; margin-top: 4px; }
+.auth-alt .or-divider { margin: 12px 0; }
+.auth-alt .spotify-btn { justify-self: stretch; margin: 0 0 10px; }
 .auth-links { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; font-family: var(--mono);
   font-size: .78rem; margin: 16px 0 0; }
 .pw-wrap { position: relative; display: block; }

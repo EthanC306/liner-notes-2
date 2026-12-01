@@ -92,6 +92,13 @@ class ArtistTopTracks(Base):
     tracks = Column(Text, default="")  # "|"-separated, best first; "" = Last.fm has none
 
 
+class SpotifyLogin(Base):
+    """Links a Spotify user to a profile, so "Connect Spotify" also works as sign-up and log-in."""
+    __tablename__ = "spotify_logins"
+    spotify_id = Column(String(255), primary_key=True)
+    profile_id = Column(Integer, ForeignKey("profiles.id", ondelete="CASCADE"), unique=True, nullable=False)
+
+
 class ArtistImage(Base):
     """Shared cache of artist photos from Spotify search, matched by name. url None = Spotify had no match."""
     __tablename__ = "artist_images"

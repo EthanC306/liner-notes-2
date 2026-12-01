@@ -68,7 +68,6 @@ function chart(canvas, config) {
 }
 
 // ---------- Upload / landing ----------
-const status = (msg) => ($("#landing-status").textContent = msg);
 
 // Used by the import page and "Add more data" on the You tab.
 async function upload(files, name) {
@@ -83,40 +82,36 @@ async function upload(files, name) {
     toast(`Read ${fmt(r.plays_parsed)} plays and ${fmt(r.playlist_tracks)} playlist tracks.`);
     if (st) st.textContent = "";
     start();
-  } catch (e) { toast(e.message); if (st) st.textContent = e.message; }
+    return true;
+  } catch (e) { toast(e.message); if (st) st.textContent = e.message; return false; }
 }
 
 const DEMO_STORE = "linernotes.demo";
 
-async function openDemo() {
-  // Reuse the demo profile from last time if it still exists, so going back and forth is instant.
-  let demoKey = null;
-  try { demoKey = localStorage.getItem(DEMO_STORE); } catch {}
-  if (demoKey) {
-    setKey(demoKey);
-    try { await api("/api/me", { probe: true }); return start(); } catch { setKey(null); }
-  }
-  status("Loading the demo listener…");
-  try {
-    const r = await api("/api/demo", { method: "POST" });
-    setKey(r.key);
-    try {
-      localStorage.setItem(DEMO_STORE, r.key);
-      if (r.friend_key) localStorage.setItem("linernotes.friend", r.friend_key);
-    } catch {}
-    status("");
-    start();
-  } catch (e) { status(e.message); }
-}
-
 function initLanding() {
-  $("#demo-btn").addEventListener("click", openDemo);
+  // Logged out: Connect Spotify doubles as sign-up / log-in (no key sent, so the server makes or finds the account).
+  const spotifyLogin = async (ev) => {
+    const btn = ev.currentTarget; btn.disabled = true;
+    try { location.assign((await api("/api/spotify/start", { method: "POST" })).url); }
+    catch (e) { toast(e.message); btn.disabled = false; }
+  };
+  $("#start-spotify").addEventListener("click", spotifyLogin);
+  $("#auth-spotify").addEventListener("click", spotifyLogin);
+  // Logged out: upload as a guest. The profile key is kept in this browser; signing up later saves it to an account.
+  $("#start-upload").addEventListener("click", () => $("#guest-files").click());
+  $("#guest-files").addEventListener("change", (ev) => {
+    const files = [...ev.target.files]; ev.target.value = "";
+    if (files.length) upload(files).then((ok) => { if (ok && isGuest()) toast("You're in as a guest. Create an account to save your stats."); });
+  });
   // Account buttons: the landing corner, the demo's Sign up, and the logged-in corner.
   $("#login-btn").addEventListener("click", () => openAuth("login"));
   $("#landing-signup-btn").addEventListener("click", () => openAuth("signup"));
   $("#signup-btn").addEventListener("click", () => openAuth("signup"));
   $("#open-notes-btn").addEventListener("click", () => start());
-  $("#logout-btn").addEventListener("click", logout);
+  $("#logout-btn").addEventListener("click", () => {
+    if (isGuest() && !confirm("You're a guest, so logging out loses these stats unless you create an account first. Log out anyway?")) return;
+    logout();
+  });
   initAuth();
   initImport();
   initSpotify();
@@ -143,13 +138,16 @@ let resetToken = null;
 function accountEmail() { try { return localStorage.getItem(ACCOUNT_STORE); } catch { return null; } }
 function setAccount(email) { try { email ? localStorage.setItem(ACCOUNT_STORE, email) : localStorage.removeItem(ACCOUNT_STORE); } catch {} }
 
+// A guest uploaded without an account: they have a key but nothing to log back in with.
+const isGuest = () => !!key && !accountEmail();
+
 function refreshCorner() {
-  const signedIn = !!(key && accountEmail());
+  const signedIn = !!key;
   $("#corner-account").hidden = !signedIn;
   $(".corner-auth:not(#corner-account)").hidden = signedIn;
   $("#home-public").hidden = signedIn;
   $("#home-import").hidden = !signedIn;
-  if (signedIn) $("#import-who").textContent = `Logged in as ${accountEmail()}`;
+  if (signedIn) $("#import-who").textContent = isGuest() ? "Browsing as a guest" : `Logged in as ${accountEmail()}`;
 }
 
 // Quick setup: connect Spotify. The server sends us to Spotify's login and back to /home.
@@ -241,11 +239,13 @@ async function submitAuth(e) {
       $(".auth-links").insertAdjacentHTML("beforebegin", '<p class="auth-sent muted">If an account exists for that email, a reset link has been created. It works for one hour.</p>');
       return;
     }
+    const savedGuest = authMode === "signup" && r.key === key;  // the server kept this guest's uploaded stats
     setKey(r.key); setAccount(r.email);
     if (authMode === "reset") history.replaceState(null, "", "/");
     $("#auth").close(); form.reset();
     toast(authMode === "signup" ? `Welcome, ${r.name}!` : authMode === "reset" ? "Password updated." : `Welcome back, ${r.name}.`);
-    navigate("/");  // logged-in home = import page
+    if (savedGuest) { $("#signup-btn").hidden = true; refreshCorner(); toast("Account created. Your stats are saved."); }
+    else navigate("/");  // logged-in home = import page
   } catch (err) {
     $("#auth-error").textContent = err.message;
     $("#auth-submit").disabled = false;
@@ -306,6 +306,7 @@ const SECTIONS = [
   ] },
   { id: "habits", label: "Habits", pages: [
     { id: "ghosts", label: "Ghosts", filtered: true },
+    { id: "repeats", label: "Repeats", filtered: true },
     { id: "love", label: "Skips & love", filtered: true },
     { id: "cleanup", label: "Clean up" },
   ] },
@@ -367,7 +368,10 @@ async function boot() {
   try { me = await api("/api/me", { probe: true }); } catch { setKey(null); history.replaceState(null, "", "/"); showLanding(); return false; }
   let demoKey = null;
   try { demoKey = localStorage.getItem(DEMO_STORE); } catch {}
-  $("#signup-btn").hidden = !demoKey || demoKey !== key;
+  const isDemo = !!demoKey && demoKey === key;
+  if (me.spotify_login && !accountEmail()) { setAccount(me.email || me.name || "Spotify"); refreshCorner(); }
+  $("#signup-btn").hidden = !isDemo && (!!me.email || me.spotify_login);
+  $("#signup-btn").textContent = isDemo ? "Sign up" : "Create an account to save";
   $("#who").textContent = `The listening history of ${me.name}`;
   const ov = await api("/api/stats/overview");
   hasPlays = me.has_plays;
@@ -529,6 +533,23 @@ const QUICK_VIEWS = {
     draw();
   },
 
+  async repeats(v) {
+    const r = await stat("repeats");
+    const day = (d) => new Date(d + "T00:00:00").toLocaleDateString(undefined, { month: "long", day: "numeric", year: "numeric" });
+    const span = (x) => x.start === x.end ? `on ${day(x.start)}`
+      : `from ${day(x.start)} to ${day(x.end)}`;
+    v.innerHTML = `<p class="kicker">Repeats</p><h2>Songs you couldn't stop playing</h2>
+      <p class="muted">Stretches where one song kept coming back, with each play within two days of the last. Biggest first.</p>
+      ${r.length ? `<div class="grid">${r.map((x) => `<article class="ghost">
+        <p class="gone">${fmt(x.plays)} plays in ${fmt(x.days)} day${x.days > 1 ? "s" : ""}</p>
+        <div class="artist-head">${avatar(x.artist)}<h3>${esc(x.artist)} – ${esc(x.track)} phase</h3></div>
+        <p>You played <b>${esc(x.track)}</b> ${fmt(x.plays)} times ${span(x)}.</p>
+        ${x.days > 1 ? `<p class="sub">Peak: ${fmt(x.peak_day_plays)} plays on ${day(x.peak_day)} · played on ${fmt(x.active_days)} of those ${fmt(x.days)} days</p>` : ""}
+      </article>`).join("")}</div>`
+        : empty("No repeat phases in this range. You keep it varied.")}`;
+    fillAvatars(v);
+  },
+
   async decades(v) {
     const q = await api("/api/spotify/quick");
     v.innerHTML = `${quickBanner(q)}
@@ -679,15 +700,22 @@ const VIEWS = {
 
   async time(v) {
     const d = await stat("timeline");
-    v.innerHTML = `<h2>Who you listened to over time</h2><p class="muted">Minutes per month for your top artists in this range.</p>
+    v.innerHTML = `<h2>Who you listened to over time</h2><p class="muted">Minutes per month. Every artist who made a month's
+      top 5 gets a line, so short obsessions show up too. Hover a month for its top 10, biggest first.</p>
       <div class="chart-box tall"><canvas id="tl"></canvas></div>`;
     const pal = palette();
+    const many = d.series.length > 12;
     chart($("#tl"), {
       type: "line",
       data: { labels: d.months, datasets: d.series.map((s, i) => ({ label: s.artist, data: s.data, borderColor: pal[i % pal.length],
-        backgroundColor: pal[i % pal.length], tension: 0.35, pointRadius: 0, borderWidth: 2 })) },
+        backgroundColor: pal[i % pal.length], tension: 0.35, pointRadius: 0, borderWidth: many ? 1.5 : 2 })) },
       options: { maintainAspectRatio: false, interaction: { mode: "index", intersect: false },
-        plugins: { legend: { position: "bottom" } }, scales: { y: { beginAtZero: true, title: { display: true, text: "minutes" } } } },
+        plugins: { legend: { display: !many, position: "bottom" },
+          // The tooltip reads each month's full ranking (every artist, not just the ones with lines), biggest first.
+          tooltip: { filter: (it) => it.datasetIndex === 0,
+            callbacks: { label: () => null,
+              afterBody: (items) => (d.ranking[items[0].dataIndex] || []).map((r, i) => `${i + 1}. ${r.artist}: ${fmt(r.minutes)} min`) } } },
+        scales: { y: { beginAtZero: true, title: { display: true, text: "minutes" } } } },
     });
   },
 
@@ -776,15 +804,44 @@ const VIEWS = {
   },
 
   async discover(v) {
-    v.innerHTML = `<p class="kicker">Discover</p><h2>Who to try next</h2>${spinner("Ranking candidates from real similar-artist data…")}${skeleton(6)}`;
-    const r = await api("/api/recommendations");
+    // Inputs: a genre (bases picks on your artists in it) and up to 5 artists you love (find more like them).
+    const st = VIEWS.discover;
+    st.seeds = st.seeds || []; st.genre = st.genre || "";
+    v.innerHTML = `<p class="kicker">Discover</p><h2>Who to try next</h2>${spinner("Loading your artists…")}`;
+    const top = (await api("/api/stats/top?by=minutes")).artists;
+    const genres = [...new Set(top.flatMap((a) => a.genres))].sort();
+    const shown = top.filter((a) => !st.genre || a.genres.some((g) => g.includes(st.genre)));
+    const qs = new URLSearchParams();
+    st.seeds.forEach((a) => qs.append("seed", a));
+    if (st.genre && !st.seeds.length) qs.set("genre", st.genre);
     v.innerHTML = `<p class="kicker">Discover</p><h2>Who to try next</h2>
-      <p class="muted">${r.ai ? "Ranked and explained by the local AI, which can only pick from real similar-artist data." : "Ranked by similarity to what you play now. (The local AI is off, so no written explanations.)"}</p>
+      <div class="toolbar" style="flex-wrap:wrap;gap:8px"><label class="muted" for="dc-genre">Genre</label>
+        <select id="dc-genre"><option value="">Any genre</option>${genres.map((g) => `<option ${g === st.genre ? "selected" : ""}>${esc(g)}</option>`).join("")}</select>
+        ${st.seeds.length ? `<button class="btn small" id="dc-clear">Clear picks</button>` : ""}</div>
+      <p class="muted">Pick up to 5 artists you love to find more like them${st.genre ? ` (showing your ${esc(st.genre)} artists)` : ""}.</p>
+      <div id="dc-seeds" style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:20px">
+        ${shown.slice(0, 40).map((a) => `<button class="btn small ${st.seeds.includes(a.artist) ? "primary" : ""}" data-seed="${esc(a.artist)}"
+          aria-pressed="${st.seeds.includes(a.artist)}">${esc(a.artist)}</button>`).join("") || `<span class="muted">None of your top artists are tagged ${esc(st.genre)}.</span>`}
+      </div>
+      <div id="dc-out">${spinner("Ranking candidates from real similar-artist data…")}${skeleton(6)}</div>`;
+    $("#dc-genre").addEventListener("change", (e) => { st.genre = e.target.value; rerender(); });
+    $("#dc-clear")?.addEventListener("click", () => { st.seeds = []; rerender(); });
+    v.querySelectorAll("[data-seed]").forEach((b) => b.addEventListener("click", () => {
+      const a = b.dataset.seed;
+      st.seeds = st.seeds.includes(a) ? st.seeds.filter((x) => x !== a) : [...st.seeds, a].slice(-5);
+      rerender();
+    }));
+    const r = await api(`/api/recommendations?${qs}`);
+    const out = $("#dc-out", v);
+    if (!out) return;
+    const basis = st.seeds.length ? `Similar to ${st.seeds.map(esc).join(", ")}.` : st.genre ? `Based on your ${esc(st.genre)} artists.` : "Based on what you play now.";
+    out.innerHTML = `<p class="muted">${basis} ${r.ai ? "Ranked and explained by the local AI, which can only pick from real similar-artist data." : "Ranked by similarity. (The local AI is off, so no written explanations.)"}</p>
       ${r.items.length ? `<div class="grid">${r.items.map((c) => `<article class="ghost"><div class="artist-head">${avatar(c.artist)}<h3>${esc(c.artist)}</h3></div>
         <p>${esc(c.why)}</p>${c.tracks?.length ? `<p class="sub">Start with: ${c.tracks.map(esc).join(" · ")}</p>` : ""}
         <p><a href="https://open.spotify.com/search/${encodeURIComponent(c.artist)}" target="_blank" rel="noopener">Open in Spotify ↗</a></p></article>`).join("")}</div>`
-        : empty("No recommendations yet. Similar-artist data is still being looked up, or LASTFM_API_KEY isn't set.")}`;
-    fillAvatars(v);
+        : empty(st.seeds.length || st.genre ? "No new artists found for that. Similar-artist data may not be looked up yet for those artists, or LASTFM_API_KEY isn't set."
+          : "No recommendations yet. Similar-artist data is still being looked up, or LASTFM_API_KEY isn't set.")}`;
+    fillAvatars(out);
   },
 
   async compare(v) {
@@ -917,9 +974,25 @@ async function showShared(slug) {
   } catch (e) { v.innerHTML = empty(esc(e.message)) + '<a class="btn ghost" href="/">Liner Notes</a>'; }
 }
 
+// Back from "Connect Spotify" while logged out: trade the one-time code for this account's key.
+async function claimSpotifyLogin() {
+  const q = new URLSearchParams(location.search), code = q.get("spotify_login");
+  if (!code) return;
+  q.delete("spotify_login");
+  history.replaceState(null, "", location.pathname + (q.size ? `?${q}` : ""));
+  try {
+    const r = await api("/api/spotify/login", { method: "POST", headers: { "Content-Type": "application/json" },
+                                                 body: JSON.stringify({ code }) });
+    setKey(r.key); setAccount(r.name || "Spotify");
+  } catch (e) { toast(e.message); }
+}
+
 // ---------- Boot ----------
 ["f-start", "f-end", "f-genre"].forEach((id) => $("#" + id).addEventListener("change", rerender));
-initLanding();
-const sharedSlug = new URLSearchParams(location.search).get("mixtape");
-if (sharedSlug) showShared(sharedSlug);
-else route();
+(async () => {
+  await claimSpotifyLogin();  // before initLanding, so its Spotify toast sees the rest of the query
+  initLanding();
+  const sharedSlug = new URLSearchParams(location.search).get("mixtape");
+  if (sharedSlug) showShared(sharedSlug);
+  else route();
+})();

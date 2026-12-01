@@ -14,14 +14,26 @@ import stats
 from db import ArtistInfo, Play
 
 
-def candidates(s, pid, n=15):
-    end = stats.last_played(s, pid)
+def _seed_artists(s, pid, genre=None, limit=12):
+    """Default seeds: what you play most lately; with a genre, your most-played artists tagged with it."""
+    q = select(Play.artist, func.count()).where(Play.profile_id == pid)
+    if genre:
+        tagged = select(ArtistInfo.artist).where(ArtistInfo.genres.like(f"%{genre.lower().strip()}%"))
+        q = q.where(Play.artist.in_(tagged))
+    else:
+        end = stats.last_played(s, pid)
+        q = q.where(Play.played_at >= end - timedelta(days=stats.RECENT_DAYS))
+    return [a for a, _ in s.execute(q.group_by(Play.artist).order_by(func.count().desc()).limit(limit))]
+
+
+def candidates(s, pid, n=15, seeds=None, genre=None):
+    """Artists similar to `seeds` (or to your defaults) that you've never played."""
+    if not stats.last_played(s, pid):
+        return []
     known = {a.lower() for (a,) in s.execute(select(Play.artist).where(Play.profile_id == pid).distinct())}
-    seeds = s.execute(select(Play.artist, func.count()).where(
-        Play.profile_id == pid, Play.played_at >= end - timedelta(days=stats.RECENT_DAYS))
-        .group_by(Play.artist).order_by(func.count().desc()).limit(12)).all()
+    seeds = seeds[:12] if seeds else _seed_artists(s, pid, genre)
     score, because = Counter(), defaultdict(list)
-    for rank, (seed, _) in enumerate(seeds):
+    for rank, seed in enumerate(seeds):
         info = s.get(ArtistInfo, seed)
         similar = info.similar.split("|") if info and info.similar else []
         for i, cand in enumerate(similar[:15]):
@@ -31,8 +43,8 @@ def candidates(s, pid, n=15):
     return [{"artist": a, "score": sc, "because": because[a][:3]} for a, sc in score.most_common(n)]
 
 
-def recommend(s, pid, use_ai=True):
-    cands = candidates(s, pid)
+def recommend(s, pid, use_ai=True, seeds=None, genre=None):
+    cands = candidates(s, pid, seeds=seeds, genre=genre)
     tops = enrich.top_tracks_many(s, [c["artist"] for c in cands])
     for c in cands:
         c["tracks"] = tops[c["artist"]][:3]

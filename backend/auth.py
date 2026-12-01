@@ -11,10 +11,11 @@ import re
 import secrets
 from datetime import datetime, timedelta
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from pydantic import BaseModel
 from sqlalchemy import select
 
+from config import DEMO_KEYS
 from db import Account, Profile, SessionLocal
 
 log = logging.getLogger("linernotes.auth")
@@ -90,12 +91,23 @@ class ResetIn(BaseModel):
 
 
 @router.post("/signup")
-def signup(body: SignupIn, s=Depends(db)):
+def signup(body: SignupIn, x_profile_key: str | None = Header(None), s=Depends(db)):
+    """Signing up while holding a guest profile's key (an upload, or a Spotify-only login) saves that profile
+    to the new account instead of starting an empty one."""
     email, password = _email(body.email), _password(body.password)
     if s.scalar(select(Account).where(Account.email == email)):
         raise HTTPException(409, "An account with that email already exists. Try logging in.")
-    p = Profile(name=body.name.strip()[:80] or email.split("@")[0][:80], secret=secrets.token_urlsafe(24))
-    s.add(p)
+    p = None
+    if x_profile_key and x_profile_key not in DEMO_KEYS:
+        p = s.scalar(select(Profile).where(Profile.secret == x_profile_key))
+        if p and s.scalar(select(Account.id).where(Account.profile_id == p.id)):
+            p = None  # already someone's account; never hand it to a second email
+    if p:
+        if body.name.strip():
+            p.name = body.name.strip()[:80]
+    else:
+        p = Profile(name=body.name.strip()[:80] or email.split("@")[0][:80], secret=secrets.token_urlsafe(24))
+        s.add(p)
     s.flush()
     s.add(Account(email=email, password_hash=hash_password(password), profile_id=p.id))
     s.commit()

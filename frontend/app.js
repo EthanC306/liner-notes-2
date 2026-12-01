@@ -108,9 +108,14 @@ function initLanding() {
   $("#landing-signup-btn").addEventListener("click", () => openAuth("signup"));
   $("#signup-btn").addEventListener("click", () => openAuth("signup"));
   $("#open-notes-btn").addEventListener("click", () => start());
-  $("#logout-btn").addEventListener("click", () => {
-    if (isGuest() && !confirm("You're a guest, so logging out loses these stats unless you create an account first. Log out anyway?")) return;
-    logout();
+  // Guests get a chance to save their stats first. "Lose export" logs out and goes home; Esc or clicking outside just closes.
+  const guestOut = $("#guest-out");
+  $("#logout-btn").addEventListener("click", () => (isGuest() ? guestOut.showModal() : logout()));
+  $("#guest-out-x").addEventListener("click", () => { guestOut.close(); logout(); });
+  $("#guest-out-signup").addEventListener("click", () => { guestOut.close(); openAuth("signup"); });
+  guestOut.addEventListener("click", (e) => {
+    const r = guestOut.getBoundingClientRect();
+    if (e.target === guestOut && (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom)) guestOut.close();
   });
   initAuth();
   initImport();
@@ -148,6 +153,29 @@ function refreshCorner() {
   $("#home-public").hidden = signedIn;
   $("#home-import").hidden = !signedIn;
   if (signedIn) $("#import-who").textContent = isGuest() ? "Browsing as a guest" : `Logged in as ${accountEmail()}`;
+  refreshSpotifyCard(signedIn);
+}
+
+// Home card copy follows what's done: nothing yet = "first look"; history in = "unlock"; connected = a green check.
+async function refreshSpotifyCard(signedIn) {
+  let me = {};
+  if (signedIn) { try { me = await api("/api/me", { probe: true }); } catch {} }
+  const connected = !!(me.spotify || me.spotify_login), extended = !!me.extended;
+  $("#sp-first-look").hidden = connected || extended;
+  $("#sp-unlock").hidden = connected || !extended;
+  $("#sp-done").hidden = !connected;
+  $("#spotify-connect").hidden = connected;
+  $(".quick-setup").classList.toggle("done", connected);
+  setDropLocked(signedIn && extended);
+}
+
+function setDropLocked(on) {
+  const drop = $("#drop");
+  drop.classList.toggle("locked", on);
+  drop.classList.remove("dismissed");
+  $(".drop-title", drop).innerHTML = on ? '<span class="check" aria-hidden="true">✓</span> Extended history uploaded' : "Drop your Spotify export here";
+  $(".drop-sub", drop).textContent = on ? "Hover to reset and upload again" : "the .zip, or the JSON files inside it";
+  $("#upload-form button[type=submit]").disabled = on;
 }
 
 // Quick setup: connect Spotify. The server sends us to Spotify's login and back to /home.
@@ -179,9 +207,24 @@ function initImport() {
   input.addEventListener("change", () => { picked = [...input.files]; ready(); });
   ["dragover", "dragenter"].forEach((e) => drop.addEventListener(e, (ev) => { ev.preventDefault(); drop.classList.add("over"); }));
   ["dragleave", "drop"].forEach((e) => drop.addEventListener(e, () => drop.classList.remove("over")));
-  drop.addEventListener("drop", (ev) => { ev.preventDefault(); picked = [...ev.dataTransfer.files]; ready(); });
+  drop.addEventListener("drop", (ev) => { ev.preventDefault(); if (!drop.classList.contains("locked")) { picked = [...ev.dataTransfer.files]; ready(); } });
+  // Locked (extended history already in): clicking doesn't open the file picker; Reset clears it, Cancel hides the offer.
+  drop.addEventListener("click", (ev) => { if (drop.classList.contains("locked")) ev.preventDefault(); });
+  drop.addEventListener("mouseleave", () => drop.classList.remove("dismissed"));
+  $("#drop-cancel").addEventListener("click", (ev) => { ev.preventDefault(); drop.classList.add("dismissed"); ev.currentTarget.blur(); });
+  $("#drop-reset").addEventListener("click", async (ev) => {
+    ev.preventDefault();
+    const b = ev.currentTarget; b.disabled = true;
+    try {
+      await api("/api/me/reset", { method: "POST" });
+      cache.clear(); refreshCorner();
+      toast("History cleared. Upload your export again.");
+    } catch (e) { toast(e.message); }
+    b.disabled = false;
+  });
   $("#upload-form").addEventListener("submit", (ev) => {
     ev.preventDefault();
+    if (drop.classList.contains("locked")) return;
     if (!picked.length) { $("#upload-status").textContent = "Pick your export first."; return; }
     upload(picked);
   });
@@ -447,6 +490,8 @@ $("#filter-chips").addEventListener("click", (e) => {
 const skeleton = (cards = 3) => `<div class="skel-wrap" aria-busy="true" aria-label="Loading">
   <div class="skel skel-line" style="width:40%"></div><div class="skel skel-line" style="width:65%"></div>
   <div class="grid">${'<div class="skel skel-card"></div>'.repeat(cards)}</div></div>`;
+// Inline "still working" note for text that sits inside a paragraph.
+const aiNote = (msg) => `<span class="ai-pending"><span class="spinner" aria-hidden="true"></span>${esc(msg)}</span>`;
 const spinner = (msg) => `<p class="loading"><span class="spinner" aria-hidden="true"></span>${esc(msg)}</p>`;
 
 // ---------- Fix-it export ----------
@@ -804,44 +849,77 @@ const VIEWS = {
   },
 
   async discover(v) {
-    // Inputs: a genre (bases picks on your artists in it) and up to 5 artists you love (find more like them).
+    // Inputs: a genre (bases picks on your artists in it) and up to 5 artists you love, found by searching your history.
     const st = VIEWS.discover;
     st.seeds = st.seeds || []; st.genre = st.genre || "";
     v.innerHTML = `<p class="kicker">Discover</p><h2>Who to try next</h2>${spinner("Loading your artists…")}`;
     const top = (await api("/api/stats/top?by=minutes")).artists;
     const genres = [...new Set(top.flatMap((a) => a.genres))].sort();
-    const shown = top.filter((a) => !st.genre || a.genres.some((g) => g.includes(st.genre)));
     const qs = new URLSearchParams();
     st.seeds.forEach((a) => qs.append("seed", a));
     if (st.genre && !st.seeds.length) qs.set("genre", st.genre);
+    const full = st.seeds.length >= 5;
     v.innerHTML = `<p class="kicker">Discover</p><h2>Who to try next</h2>
       <div class="toolbar" style="flex-wrap:wrap;gap:8px"><label class="muted" for="dc-genre">Genre</label>
-        <select id="dc-genre"><option value="">Any genre</option>${genres.map((g) => `<option ${g === st.genre ? "selected" : ""}>${esc(g)}</option>`).join("")}</select>
-        ${st.seeds.length ? `<button class="btn small" id="dc-clear">Clear picks</button>` : ""}</div>
-      <p class="muted">Pick up to 5 artists you love to find more like them${st.genre ? ` (showing your ${esc(st.genre)} artists)` : ""}.</p>
-      <div id="dc-seeds" style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:20px">
-        ${shown.slice(0, 40).map((a) => `<button class="btn small ${st.seeds.includes(a.artist) ? "primary" : ""}" data-seed="${esc(a.artist)}"
-          aria-pressed="${st.seeds.includes(a.artist)}">${esc(a.artist)}</button>`).join("") || `<span class="muted">None of your top artists are tagged ${esc(st.genre)}.</span>`}
+        <select id="dc-genre"><option value="">Any genre</option>${genres.map((g) => `<option ${g === st.genre ? "selected" : ""}>${esc(g)}</option>`).join("")}</select></div>
+      <label class="muted" for="dc-search">Pick up to 5 artists you love to find more like them${st.genre ? ` (searching your ${esc(st.genre)} artists)` : ""}.</label>
+      <div class="seed-picker">
+        <div class="seed-chips">${st.seeds.map((a) => `<span class="seed-chip">${esc(a)}<button type="button" data-unseed="${esc(a)}" aria-label="Remove ${esc(a)}">&times;</button></span>`).join("")}</div>
+        <div class="seed-search"><input id="dc-search" type="search" autocomplete="off" role="combobox" aria-expanded="false" aria-controls="dc-sugg"
+          placeholder="${full ? "5 picked. Remove one to add another" : "Search your artists…"}" ${full ? "disabled" : ""}>
+          <ul id="dc-sugg" class="seed-sugg" role="listbox" hidden></ul></div>
       </div>
       <div id="dc-out">${spinner("Ranking candidates from real similar-artist data…")}${skeleton(6)}</div>`;
     $("#dc-genre").addEventListener("change", (e) => { st.genre = e.target.value; rerender(); });
-    $("#dc-clear")?.addEventListener("click", () => { st.seeds = []; rerender(); });
-    v.querySelectorAll("[data-seed]").forEach((b) => b.addEventListener("click", () => {
-      const a = b.dataset.seed;
-      st.seeds = st.seeds.includes(a) ? st.seeds.filter((x) => x !== a) : [...st.seeds, a].slice(-5);
-      rerender();
+    v.querySelectorAll("[data-unseed]").forEach((b) => b.addEventListener("click", () => {
+      st.seeds = st.seeds.filter((x) => x !== b.dataset.unseed); rerender();
     }));
-    const r = await api(`/api/recommendations?${qs}`);
+    // Autocomplete: every artist in your uploaded history, names starting with what you typed first, most played first.
+    const input = $("#dc-search", v), list = $("#dc-sugg", v);
+    let seq = 0, items = [], active = -1;
+    const pick = (a) => { if (!st.seeds.includes(a) && st.seeds.length < 5) st.seeds = [...st.seeds, a]; rerender(); };
+    const paint = () => {
+      list.hidden = !items.length; input.setAttribute("aria-expanded", String(!!items.length));
+      list.innerHTML = items.map((x, i) => `<li role="option" id="dc-opt-${i}" aria-selected="${i === active}" data-pick="${esc(x.artist)}"
+        class="${i === active ? "active" : ""}"><span>${esc(x.artist)}</span><span class="muted">${fmt(x.plays)} plays</span></li>`).join("");
+      if (active >= 0) input.setAttribute("aria-activedescendant", `dc-opt-${active}`); else input.removeAttribute("aria-activedescendant");
+    };
+    input.addEventListener("input", async () => {
+      const q = input.value.trim(), mine = ++seq;
+      if (!q) { items = []; active = -1; paint(); return; }
+      const res = await api(`/api/artists?${new URLSearchParams({ q, ...(st.genre ? { genre: st.genre } : {}) })}`).catch(() => []);
+      if (mine !== seq) return;  // a newer keystroke already answered
+      items = res.filter((x) => !st.seeds.includes(x.artist)); active = items.length ? 0 : -1; paint();
+    });
+    input.addEventListener("keydown", (e) => {
+      if (e.key === "ArrowDown" && items.length) { e.preventDefault(); active = (active + 1) % items.length; paint(); }
+      else if (e.key === "ArrowUp" && items.length) { e.preventDefault(); active = (active - 1 + items.length) % items.length; paint(); }
+      else if (e.key === "Enter" && active >= 0) { e.preventDefault(); pick(items[active].artist); }
+      else if (e.key === "Escape") { items = []; paint(); }
+    });
+    list.addEventListener("mousedown", (e) => { const li = e.target.closest("[data-pick]"); if (li) { e.preventDefault(); pick(li.dataset.pick); } });
+    input.addEventListener("blur", () => { items = []; paint(); });
+    // Plain similarity results come back in well under a second; the local AI takes about a minute on a CPU.
+    // So show the plain list now and swap in the AI version when (and if) it arrives.
     const out = $("#dc-out", v);
-    if (!out) return;
     const basis = st.seeds.length ? `Similar to ${st.seeds.map(esc).join(", ")}.` : st.genre ? `Based on your ${esc(st.genre)} artists.` : "Based on what you play now.";
-    out.innerHTML = `<p class="muted">${basis} ${r.ai ? "Ranked and explained by the local AI, which can only pick from real similar-artist data." : "Ranked by similarity. (The local AI is off, so no written explanations.)"}</p>
-      ${r.items.length ? `<div class="grid">${r.items.map((c) => `<article class="ghost"><div class="artist-head">${avatar(c.artist)}<h3>${esc(c.artist)}</h3></div>
-        <p>${esc(c.why)}</p>${c.tracks?.length ? `<p class="sub">Start with: ${c.tracks.map(esc).join(" · ")}</p>` : ""}
-        <p><a href="https://open.spotify.com/search/${encodeURIComponent(c.artist)}" target="_blank" rel="noopener">Open in Spotify ↗</a></p></article>`).join("")}</div>`
-        : empty(st.seeds.length || st.genre ? "No new artists found for that. Similar-artist data may not be looked up yet for those artists, or LASTFM_API_KEY isn't set."
-          : "No recommendations yet. Similar-artist data is still being looked up, or LASTFM_API_KEY isn't set.")}`;
-    fillAvatars(out);
+    const draw = (r, aiPending) => {
+      out.innerHTML = `<p class="muted">${basis} ${r.ai ? "Ranked and explained by the local AI, which can only pick from real similar-artist data."
+          : aiPending ? `Ranked by similarity. ${aiNote("The local AI is writing notes. They'll appear here in about a minute.")}`
+          : "Ranked by similarity."}</p>
+        ${r.items.length ? `<div class="grid">${r.items.map((c) => `<article class="ghost"><div class="artist-head">${avatar(c.artist)}<h3>${esc(c.artist)}</h3></div>
+          <p>${esc(c.why)}</p>${c.tracks?.length ? `<p class="sub">Start with: ${c.tracks.map(esc).join(" · ")}</p>` : ""}
+          <p><a href="https://open.spotify.com/search/${encodeURIComponent(c.artist)}" target="_blank" rel="noopener">Open in Spotify ↗</a></p></article>`).join("")}</div>`
+          : empty(st.seeds.length || st.genre ? "No new artists found for that. Similar-artist data may not be looked up yet for those artists, or LASTFM_API_KEY isn't set."
+            : "No recommendations yet. Similar-artist data is still being looked up, or LASTFM_API_KEY isn't set.")}`;
+      fillAvatars(out);
+    };
+    const plain = await api(`/api/recommendations?${qs}&ai=false`);
+    draw(plain, plain.items.length > 0);
+    if (!plain.items.length) return;
+    const smart = await api(`/api/recommendations?${qs}&ai=true`).catch(() => null);
+    if (!out.isConnected) return;  // you moved on (new picks, another page) while the AI was thinking
+    draw(smart?.ai ? smart : plain, false);
   },
 
   async compare(v) {
@@ -905,9 +983,23 @@ const VIEWS = {
     const draw = async () => {
       $("#mx-len-v").textContent = $("#mx-len").value; $("#mx-gone-v").textContent = $("#mx-gone").value;
       $("#mx-out").innerHTML = spinner("Rewinding…");
-      tape = await api(`/api/mixtape?length=${$("#mx-len").value}&months_gone=${$("#mx-gone").value}&ai=${$("#mx-ai").checked}`);
+      const mine = ++drawSeq, base = `/api/mixtape?length=${$("#mx-len").value}&months_gone=${$("#mx-gone").value}`;
+      tape = await api(`${base}&ai=false`);
+      if (mine !== drawSeq) return;
       if (!tape.tracks.length) { $("#mx-out").innerHTML = empty("Nothing you loved has gone quiet that long. Try a shorter gap."); return; }
-      $("#mx-out").innerHTML = `${cassette(tape.title, tape.tracks, tape.ai ? "liner notes by AI" : "")}
+      const wantAi = $("#mx-ai").checked;
+      paint(wantAi);
+      if (!wantAi) return;
+      // The local AI takes about a minute; the plain tape is already on screen, so swap the AI one in when it's ready.
+      const smart = await api(`${base}&ai=true`).catch(() => null);
+      if (mine !== drawSeq || !$("#mx-out")?.isConnected) return;  // sliders moved or you left the page
+      if (smart?.ai) tape = smart;
+      paint(false);
+    };
+    let drawSeq = 0;
+    const paint = (aiPending) => {
+      $("#mx-out").innerHTML = `${aiPending ? `<p class="muted">${aiNote("Here's the tape. The local AI is writing liner notes, which take about a minute.")}</p>` : ""}
+        ${cassette(tape.title, tape.tracks, tape.ai ? "liner notes by AI" : "")}
         <div class="toolbar"><button class="btn primary" id="mx-copy">Copy to Spotify</button>
           <button class="btn" id="mx-save">Save &amp; get share link</button></div>
         ${tape.fresh.length ? `<h3>Bonus: something new</h3><ul class="plain">${tape.fresh.map((f) =>
@@ -937,17 +1029,40 @@ const VIEWS = {
 
   async you(v) {
     const me = await api("/api/me");
+    const connected = me.spotify || me.spotify_login;
     v.innerHTML = `<h2>${esc(me.name)}</h2>
       ${me.email ? `<p class="muted">Logged in as ${esc(me.email)}</p>` : ""}
       <section class="section"><h3>Your profile key</h3><p class="muted">This is your login. Keep it to come back, share it with a friend to compare, or use it to add more data.</p>
         <div class="keybox">${esc(key)}</div></section>
-      <section class="section"><h3>Add more data</h3><p class="muted">${me.extended ? "Extended history loaded, so skips are exact." : "Only basic history so far, so skips are estimated (plays under 30s). Upload your extended history when it arrives."}
-        Duplicates are merged automatically.</p>
-        <input type="file" id="more" multiple accept=".zip,.json"> <button class="btn" id="more-btn">Upload</button></section>
+      <section class="section ${connected ? "card done" : ""}"><h3>${connected ? '<span class="check">✓</span> Spotify connected' : "Spotify"}</h3>
+        ${connected ? `<p class="muted">Your top songs, artists and playlists are in.</p>`
+          : me.extended ? `<p class="muted">Connect Spotify to unlock:</p><ul class="unlock-list"><li>Save your ghosts and mixtapes as real Spotify playlists</li>
+              <li>Play songs right inside Liner Notes</li><li>Keep your stats current with your recent plays</li></ul>
+              <button class="btn primary spotify-btn" id="you-spotify">Connect Spotify</button>`
+          : `<p class="muted">Connect Spotify for a first look at your top songs, artists, genres and decades.</p>
+              <button class="btn primary spotify-btn" id="you-spotify">Connect Spotify</button>`}</section>
+      <section class="section ${me.extended ? "card done" : ""}"><h3>${me.extended ? '<span class="check">✓</span> Extended history uploaded' : "Spotify export"}</h3>
+        ${me.extended ? `<p class="muted">Skips are exact. Uploading it again isn't needed.</p>
+            <div class="status-row"><button class="btn small" id="you-reset">Reset and upload again</button></div>`
+          : `<p class="muted">${me.has_plays ? "Only basic history so far, so skips are estimated (plays under 30s). Upload your extended history when it arrives." : "Upload your Spotify export to unlock history-based stats."}
+              Duplicates are merged automatically.</p>
+            <input type="file" id="more" multiple accept=".zip,.json"> <button class="btn" id="more-btn">Upload</button>`}</section>
       <section class="section"><h3>Privacy</h3><p class="muted">Raw files were never stored. This deletes every play, playlist and tag tied to this key.</p>
         <button class="btn danger" id="del">Delete everything</button> <button class="btn ghost" id="out">Log out</button></section>`;
-    $("#more-btn").addEventListener("click", () => { const f = $("#more").files; if (f.length) upload(f, me.name); });
-    $("#out").addEventListener("click", logout);
+    $("#more-btn")?.addEventListener("click", () => { const f = $("#more").files; if (f.length) upload(f, me.name); });
+    $("#you-spotify")?.addEventListener("click", async (e) => {
+      const b = e.currentTarget; b.disabled = true;
+      try { location.assign((await api("/api/spotify/start", { method: "POST" })).url); }
+      catch (err) { toast(err.message); b.disabled = false; }
+    });
+    $("#you-reset")?.addEventListener("click", async (e) => {
+      const b = e.currentTarget;
+      if (b.dataset.armed !== "1") { b.dataset.armed = "1"; b.textContent = "Click again to clear your history"; b.classList.add("danger"); return; }
+      b.disabled = true;
+      try { await api("/api/me/reset", { method: "POST" }); cache.clear(); toast("History cleared. Upload your export again."); rerender(); }
+      catch (err) { toast(err.message); b.disabled = false; }
+    });
+    $("#out").addEventListener("click", () => $("#logout-btn").click());  // same guest "save your data" check
     $("#del").addEventListener("click", async () => {
       if (!confirm("Delete all of your data permanently?")) return;
       await api("/api/me", { method: "DELETE" }); setKey(null); setAccount(null); location.reload();

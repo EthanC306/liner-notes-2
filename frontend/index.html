@@ -65,10 +65,28 @@
       <div id="home-import" hidden>
         <p class="kicker" id="import-who">Side A · Track 1</p>
         <section class="card quick-setup">
-          <p class="kicker">Quick setup · about a minute</p>
-          <h2>Connect Spotify for a first look</h2>
-          <p class="muted">See your top songs, artists, genres and decades straight from Spotify. History-based stats
-            (ghosts, skips, your listening clock and more) stay locked until you upload your streaming history below.</p>
+          <div id="sp-first-look">
+            <p class="kicker">Quick setup · about a minute</p>
+            <h2>Connect Spotify for a first look</h2>
+            <p class="muted">See your top songs, artists, genres and decades straight from Spotify. History-based stats
+              (ghosts, skips, your listening clock and more) stay locked until you upload your streaming history below.</p>
+          </div>
+          <!-- Shown instead once extended history is uploaded but Spotify isn't connected -->
+          <div id="sp-unlock" hidden>
+            <p class="kicker">Your history is in</p>
+            <h2>Connect Spotify to unlock</h2>
+            <ul class="unlock-list">
+              <li>Save your ghosts and mixtapes as real Spotify playlists</li>
+              <li>Play songs right inside Liner Notes</li>
+              <li>Keep your stats current with your recent plays</li>
+            </ul>
+          </div>
+          <!-- Shown once Spotify is connected -->
+          <div id="sp-done" hidden>
+            <p class="kicker">Spotify</p>
+            <h2><span class="check" aria-hidden="true">✓</span> Spotify connected</h2>
+            <p class="muted">Your top songs, artists and playlists are in.</p>
+          </div>
           <button class="btn primary spotify-btn" id="spotify-connect" type="button">Connect Spotify</button>
           <p class="status" id="spotify-status" role="status"></p>
         </section>
@@ -76,8 +94,13 @@
         <form id="upload-form" class="card upload">
           <label class="drop" id="drop">
             <input type="file" name="files" id="files" multiple accept=".zip,.json" hidden>
-            <strong>Drop your Spotify export here</strong>
-            <span>the .zip, or the JSON files inside it</span>
+            <strong class="drop-title">Drop your Spotify export here</strong>
+            <span class="drop-sub">the .zip, or the JSON files inside it</span>
+            <span class="drop-locked" role="group" aria-label="History already uploaded">
+              <b>Already uploaded.</b> Would you like to reset?
+              <span class="drop-actions"><button class="btn small" id="drop-reset" type="button">Reset</button>
+                <button class="btn small" id="drop-cancel" type="button">Cancel</button></span>
+            </span>
           </label>
           <button class="btn primary" type="submit">Read my notes</button>
           <p class="status" id="upload-status" role="status"></p>
@@ -165,6 +188,15 @@
       <span data-for="signup">Already have one? <a href="#" data-mode="login">Log in</a></span>
       <a href="#" data-mode="login" data-for="forgot reset">Back to log in</a>
     </p>
+  </dialog>
+
+  <!-- Guest logging out: offer to save their stats first -->
+  <dialog id="guest-out" class="auth-dialog" aria-labelledby="guest-out-title">
+    <h2 id="guest-out-title">Save your data!</h2>
+    <p>You're using Liner Notes as a guest. If you log out now, these stats are gone for good.</p>
+    <p class="muted">Create a free account to keep them and come back anytime.</p>
+    <button class="btn primary" id="guest-out-signup" type="button" style="width:100%">Create an account</button>
+    <button class="btn lose-export" id="guest-out-x" type="button">Lose export</button>
   </dialog>
 
   <div id="toast" class="toast" role="status" hidden></div>

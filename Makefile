@@ -1,4 +1,4 @@
-# Short commands. `make` = start the site at http://localhost:8000
+# Short commands. `make` = start the site at http://127.0.0.1:8000
 .PHONY: run run-fake-spotify setup demo test
 
 run:

@@ -1,5 +1,6 @@
 """Liner Notes API. Run: uvicorn main:app --reload  (from backend/)."""
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from dotenv import load_dotenv
 
@@ -8,13 +9,14 @@ from dotenv import load_dotenv
 load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 
 import json
+import os
 import secrets
 
 from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, Header, HTTPException, Query, UploadFile
-from fastapi.responses import FileResponse, PlainTextResponse
+from fastapi.responses import FileResponse, PlainTextResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
-from sqlalchemy import delete, select
+from sqlalchemy import case, delete, func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
@@ -24,7 +26,7 @@ import recommend
 import spotify
 import stats
 from config import DEMO_FRIEND, DEMO_KEYS, DEMO_LISTENER
-from db import (Account, SpotifyLogin, LocalTag, Mixtape, Play, PlaylistTrack, Profile, SessionLocal, SpotifySnapshot, engine,
+from db import (Account, ArtistInfo, SpotifyLogin, LocalTag, Mixtape, Play, PlaylistTrack, Profile, SessionLocal, SpotifySnapshot, engine,
                 init_db)
 from parser import ExportError, parse_export
 
@@ -38,6 +40,18 @@ app = FastAPI(title="Liner Notes")
 app.include_router(auth.router)
 app.include_router(spotify.router)
 init_db()
+
+
+@app.middleware("http")
+async def same_host_as_spotify(request, call_next):
+    """Spotify only allows 127.0.0.1 redirect URIs, and the browser keeps localhost and 127.0.0.1 logins apart.
+    So open pages on the redirect URI's host; otherwise you come back from Spotify looking logged out."""
+    want = urlsplit(os.getenv("SPOTIFY_REDIRECT_URI", "")).netloc
+    host = request.headers.get("host", "")
+    if (want and host and host != want and request.method == "GET" and not request.url.path.startswith("/api/")
+            and host.split(":")[0] == "localhost" and host.split(":")[1:] == want.split(":")[1:]):
+        return RedirectResponse(str(request.url.replace(netloc=want)), status_code=307)
+    return await call_next(request)
 
 
 @app.middleware("http")
@@ -167,6 +181,18 @@ def delete_me(p=Depends(profile), s=Depends(db)):
     return {"deleted": True}
 
 
+@app.post("/api/me/reset")
+def reset_history(p=Depends(profile), s=Depends(db)):
+    """Clear uploaded history (plays and playlists) so the export can be uploaded fresh. Keeps the account."""
+    if p.secret in DEMO_KEYS:
+        raise HTTPException(403, "The demo listener is shared, so it can't be reset.")
+    for model in (Play, PlaylistTrack):
+        s.execute(delete(model).where(model.profile_id == p.id))
+    p.has_extended = False
+    s.commit()
+    return {"reset": True}
+
+
 def _delete_profile(s, pid):
     for model in (Account, SpotifyLogin, SpotifySnapshot, Play, PlaylistTrack, LocalTag, Mixtape):
         s.execute(delete(model).where(model.profile_id == pid))
@@ -216,6 +242,22 @@ def export_tracks(body: TrackList):
     uris = [t["uri"] for t in body.tracks if t.get("uri")]
     rest = [f"{t.get('artist', '')} - {t.get('track', '')}" for t in body.tracks if not t.get("uri")]
     return "\n".join(uris + (["", "# No URI in your export for these (search manually):"] + rest if rest else []))
+
+
+@app.get("/api/artists")
+def artist_search(q: str = "", genre: str | None = None, limit: int = 8, p=Depends(profile), s=Depends(db)):
+    """Your artists matching `q`: names starting with it first, then names containing it, most played first."""
+    q = q.strip().lower()
+    if not q:
+        return []
+    like = q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    starts = case((func.lower(Play.artist).like(f"{like}%", escape="\\"), 0), else_=1)
+    stmt = (select(Play.artist, func.count()).where(Play.profile_id == p.id,
+                                                     func.lower(Play.artist).like(f"%{like}%", escape="\\"))
+            .group_by(Play.artist).order_by(starts, func.count().desc()).limit(max(1, min(limit, 20))))
+    if genre:
+        stmt = stmt.where(Play.artist.in_(select(ArtistInfo.artist).where(ArtistInfo.genres.like(f"%{genre.lower().strip()}%"))))
+    return [{"artist": a, "plays": n} for a, n in s.execute(stmt)]
 
 
 @app.get("/api/recommendations")

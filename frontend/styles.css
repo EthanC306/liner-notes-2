@@ -326,3 +326,41 @@ td.rank { font-family: var(--mono); color: var(--ink-2); width: 2.5rem; }
 .artist-head { display: flex; align-items: center; gap: 12px; margin-bottom: 6px; }
 .artist-head h3 { margin: 0; overflow-wrap: anywhere; }
 @media (prefers-reduced-motion: reduce) { .avatar img { transition: none; } }
+
+/* "Connect Spotify to unlock" list on the home card */
+.unlock-list { margin: 0 0 16px; padding-left: 1.2em; display: grid; gap: 6px; }
+/* Guest log-out: the deliberate "throw it away" choice */
+.lose-export { width: 100%; margin-top: 10px; background: none; color: var(--c4); border-color: var(--c4); }
+.lose-export:hover { background: var(--c4); color: var(--paper); }
+/* Extended history already uploaded: the drop zone grays out on hover and offers a reset instead */
+.drop { position: relative; }
+.drop-locked { display: none; }
+.drop.locked { cursor: default; }
+.drop.locked:hover:not(.dismissed), .drop.locked.over { border-color: var(--rule); background: var(--rule); }
+.drop.locked:hover:not(.dismissed) > :not(.drop-locked), .drop.locked:not(.dismissed):focus-within > :not(.drop-locked) { visibility: hidden; }
+.drop.locked:hover:not(.dismissed) .drop-locked, .drop.locked:not(.dismissed):focus-within .drop-locked {
+  display: grid; place-content: center; gap: 10px; position: absolute; inset: 0; color: var(--ink); font-size: 1rem; }
+.drop-actions { display: flex; gap: 8px; justify-content: center; }
+#drop-reset { border-color: var(--c4); color: var(--c4); }
+/* Done states: grayed out with a green check */
+.check { color: #2e9d57; font-weight: 700; }
+.card.done, .drop.locked { opacity: .75; filter: grayscale(.35); }
+.drop.locked { background: var(--rule); border-style: solid; }
+.card.done:hover, .drop.locked:hover { opacity: 1; }
+.status-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+/* Discover: search your artists, picks shown as black chips */
+.seed-picker { display: grid; gap: 10px; margin: 8px 0 20px; max-width: 520px; }
+.seed-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.seed-chips:empty { display: none; }
+.seed-chip { display: inline-flex; align-items: center; gap: 6px; background: #111; color: #fff; border-radius: 3px;
+  padding: 5px 6px 5px 10px; font-family: var(--mono); font-size: .85rem; border: 1px solid #555; }
+.seed-chip button { background: none; border: 0; color: inherit; font-size: 1.1rem; line-height: 1; cursor: pointer; padding: 0 4px; opacity: .8; }
+.seed-chip button:hover, .seed-chip button:focus-visible { opacity: 1; }
+.seed-search { position: relative; }
+.seed-search input { width: 100%; }
+.seed-sugg { position: absolute; z-index: 5; top: calc(100% + 4px); left: 0; right: 0; margin: 0; padding: 4px 0; list-style: none;
+  background: var(--paper); border: 1px solid var(--rule); border-radius: 3px; box-shadow: 0 6px 20px rgb(0 0 0 / .25); }
+.seed-sugg li { display: flex; justify-content: space-between; gap: 12px; padding: 7px 10px; cursor: pointer; }
+.seed-sugg li.active, .seed-sugg li:hover { background: var(--rule); }
+/* "AI is still writing" note above results that are already usable */
+.ai-pending { display: inline-flex; align-items: center; gap: 6px; }

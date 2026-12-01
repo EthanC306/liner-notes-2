@@ -122,12 +122,14 @@ def _first_model() -> str | None:
         return None
 
 
-def ollama(prompt: str, as_json: bool = False) -> str | None:
+def ollama(prompt: str, as_json: bool = False, temperature: float | None = None) -> str | None:
     """Returns None if Ollama isn't running, so callers can fall back."""
     model = OLLAMA_MODEL or _first_model()
     if not model:
         return None
     body = {"model": model, "prompt": prompt, "stream": False}
+    if temperature is not None:
+        body["options"] = {"temperature": temperature}
     if as_json:
         body["format"] = "json"
     try:
@@ -137,8 +139,8 @@ def ollama(prompt: str, as_json: bool = False) -> str | None:
         return None
 
 
-def ollama_json(prompt: str):
-    raw = ollama(prompt, as_json=True)
+def ollama_json(prompt: str, temperature: float | None = None):
+    raw = ollama(prompt, as_json=True, temperature=temperature)
     try:
         return json.loads(raw) if raw else None
     except json.JSONDecodeError:

@@ -4,6 +4,9 @@ Candidates always come from real similarity data (Last.fm similar artists, cache
 artist_info). The LLM may only reorder and explain that list; anything it returns that
 isn't in the list is dropped. With Ollama off, plain similarity scores are used.
 """
+import json
+import re
+import time
 from collections import Counter, defaultdict
 from datetime import timedelta
 
@@ -26,21 +29,59 @@ def _seed_artists(s, pid, genre=None, limit=12):
     return [a for a, _ in s.execute(q.group_by(Play.artist).order_by(func.count().desc()).limit(limit))]
 
 
+# "Lil Peep & Lil Tracy", "lil peep, lil tracy", "A feat. B", "A x B": collaboration names Last.fm lists as artists.
+_COLLAB = re.compile(r"\s*(?:&|,|\+|/|\bfeat\.?|\bft\.?|\bfeaturing\b|\bwith\b|\bx\b|\band\b)\s*", re.I)
+
+
+def _norm(name: str) -> str:
+    return re.sub(r"[^\w]+", " ", name.casefold().replace("$", "s")).strip()
+
+
+def _people(name: str) -> set[str]:
+    """Each artist in a name, normalized; a solo artist gives one."""
+    parts = {_norm(p) for p in _COLLAB.split(name)}
+    return {p for p in parts if p} | {_norm(name)}
+
+
 def candidates(s, pid, n=15, seeds=None, genre=None):
     """Artists similar to `seeds` (or to your defaults) that you've never played."""
     if not stats.last_played(s, pid):
         return []
-    known = {a.lower() for (a,) in s.execute(select(Play.artist).where(Play.profile_id == pid).distinct())}
+    known = {_norm(a) for (a,) in s.execute(select(Play.artist).where(Play.profile_id == pid).distinct())}
     seeds = seeds[:12] if seeds else _seed_artists(s, pid, genre)
-    score, because = Counter(), defaultdict(list)
+    score, because, names = Counter(), defaultdict(list), {}
     for rank, seed in enumerate(seeds):
         info = s.get(ArtistInfo, seed)
         similar = info.similar.split("|") if info and info.similar else []
         for i, cand in enumerate(similar[:15]):
-            if cand and cand.lower() not in known:
-                score[cand] += (12 - rank) * (15 - i)
-                because[cand].append(seed)
-    return [{"artist": a, "score": sc, "because": because[a][:3]} for a, sc in score.most_common(n)]
+            # Skip anyone you already play, including collabs with them ("Lil Peep & Lil Tracy").
+            if not cand or _people(cand) & known:
+                continue
+            key = _norm(cand)  # "Some Band" and "some band!" are one candidate
+            names.setdefault(key, cand)
+            score[key] += (12 - rank) * (15 - i)
+            if seed not in because[key]:
+                because[key].append(seed)
+    return [{"artist": names[k], "score": sc, "because": because[k][:3]} for k, sc in score.most_common(n)]
+
+
+# Finished AI answers, keyed by profile + exactly what the model was shown. A CPU-only local model takes about a
+# minute per answer, so revisiting the same picks should never pay that twice. One server process: memory is enough.
+_AI_CACHE: dict[str, tuple[float, object]] = {}
+AI_CACHE_TTL = 6 * 3600
+
+
+def _ai_cached(key_parts, make):
+    key = json.dumps(key_parts, sort_keys=True, default=str)
+    hit = _AI_CACHE.get(key)
+    if hit and hit[0] > time.time():
+        return hit[1]
+    out = make()
+    if out is not None:  # don't remember failures; the model may be back next time
+        if len(_AI_CACHE) > 500:
+            _AI_CACHE.clear()
+        _AI_CACHE[key] = (time.time() + AI_CACHE_TTL, out)
+    return out
 
 
 def recommend(s, pid, use_ai=True, seeds=None, genre=None):
@@ -53,26 +94,71 @@ def recommend(s, pid, use_ai=True, seeds=None, genre=None):
         return {"items": cands, "ai": False}
 
     top_genres = stats.genres(s, pid, stats.Filters())["genres"][:6]
-    listing = "\n".join(f"{i}. {c['artist']} (similar to {', '.join(c['because'])})" for i, c in enumerate(cands))
+    # Every fact the model may use, per candidate. It can't see anything else, so it has nothing else to mix up.
+    listing = "\n".join(
+        f'{i}. artist: "{c["artist"]}" | similar to: {", ".join(c["because"])}'
+        + (f' | their top songs: {", ".join(c["tracks"])}' if c["tracks"] else "")
+        for i, c in enumerate(cands))
     prompt = (
-        "You are a music recommender. The listener's top genres: "
-        f"{', '.join(g['genre'] for g in top_genres)}.\n"
-        f"Candidate artists (you may ONLY choose from these, by number):\n{listing}\n\n"
-        'Pick the best 8 for this listener. Reply as JSON: {"picks": [{"index": <number>, '
-        '"why": "<one short, specific sentence>"}]}'
+        "You recommend music. The listener's top genres: "
+        f"{', '.join(g['genre'] for g in top_genres)}.\n\n"
+        f"Candidates, one per line, with the ONLY facts you know about each:\n{listing}\n\n"
+        "Pick the best 8 for this listener. Rules:\n"
+        "- Choose only from the list, by number, and copy that line's artist name exactly into \"artist\".\n"
+        "- Each \"why\" is about that one line only. Mention only that line's artist, the artists it is similar to, "
+        "and its top songs. Never name an artist from a different line.\n"
+        "- Don't invent facts: no collaborations, members, labels, albums, history or anything not on the line.\n"
+        "- One sentence, under 25 words.\n"
+        'Reply as JSON: {"picks": [{"index": <number>, "artist": "<exact name>", "why": "<sentence>"}]}'
     )
-    out = enrich.ollama_json(prompt)
+    out = _ai_cached(["recommend", pid, prompt], lambda: enrich.ollama_json(prompt, temperature=0.2))
     picks = out.get("picks") if isinstance(out, dict) else None
     if not isinstance(picks, list):
         return {"items": cands, "ai": False}
+    known = {_norm(a) for (a,) in s.execute(select(Play.artist).where(Play.profile_id == pid)
+                                            .group_by(Play.artist).order_by(func.count().desc()).limit(300))}
     ranked, seen = [], set()
     for p in picks:
-        i = p.get("index") if isinstance(p, dict) else None
-        if isinstance(i, int) and 0 <= i < len(cands) and i not in seen:  # reject anything invented
-            seen.add(i)
-            ranked.append({**cands[i], "why": str(p.get("why") or cands[i]["why"])[:240]})
+        if not isinstance(p, dict):
+            continue
+        i = p.get("index")
+        # Reject anything invented, and any pick whose name doesn't match its number (the model mixed up lines).
+        if not (isinstance(i, int) and 0 <= i < len(cands) and i not in seen and _norm(str(p.get("artist", ""))) == _norm(cands[i]["artist"])):
+            continue
+        seen.add(i)
+        why = str(p.get("why") or "")[:240]
+        ranked.append({**cands[i], "why": why if _why_ok(why, cands[i], cands, known) else cands[i]["why"]})
     ranked += [c for i, c in enumerate(cands) if i not in seen]
     return {"items": ranked, "ai": bool(seen)}
+
+
+_COMMON = {"the", "and", "lil", "big", "young", "little", "boy", "boys", "girl", "girls", "band", "love", "dead", "black",
+           "blue", "red", "white", "sad", "baby", "kid", "kids", "king", "new", "old", "mac", "mr", "dj", "mc", "one", "two",
+           "music", "sound", "sounds", "song", "songs", "style", "fans", "fan", "rap", "rock", "pop", "emo", "trap", "indie"}
+
+
+def _words(text: str) -> set[str]:
+    return set(_norm(text).split())
+
+
+def _why_ok(why: str, cand: dict, cands: list[dict], known: set[str]) -> bool:
+    """The description may only name this candidate, the artists it's similar to and its songs.
+
+    Fails if it names another candidate or another artist you play, in full or by a distinctive word ("Oso")."""
+    if not why.strip():
+        return False
+    allowed = _norm(" ".join([cand["artist"], *cand["because"], *cand.get("tracks", [])]))
+    allowed_words = set(allowed.split())
+    text = f" {_norm(why)} "
+    others = {_norm(c["artist"]) for c in cands if c is not cand} | {_norm(b) for c in cands for b in c["because"]} | known
+    for name in others:
+        if not name or name in allowed:
+            continue
+        if f" {name} " in text:
+            return False
+        if any(len(w) >= 3 and w not in _COMMON and w not in allowed_words and f" {w} " in text for w in name.split()):
+            return False
+    return True
 
 
 def summary(s, pid):
@@ -128,11 +214,11 @@ def mixtape(s, pid, length=15, months_gone=6, use_ai=True, fresh=3):
 
     listing = "\n".join(f"{i}. \"{t['track']}\" by {t['artist']} (peaked {t['era']}, {t['plays']} plays, "
                         f"last played {t['days_gone']} days ago)" for i, t in enumerate(tracks))
-    out = enrich.ollama_json(
+    out = _ai_cached(["mixtape", pid, listing], lambda: enrich.ollama_json(
         "You are making a mixtape of songs this listener loved but forgot. Use ONLY these tracks, by number:\n"
         f"{listing}\n\nOrder ALL of them so the tape flows well, and write a short, warm liner note (max 20 words) "
         "for each using only the facts given. Also give the tape a short title. Reply as JSON: "
-        '{"title": "<title>", "order": [{"index": <number>, "note": "<note>"}]}')
+        '{"title": "<title>", "order": [{"index": <number>, "note": "<note>"}]}'))
     order = out.get("order") if isinstance(out, dict) else None
     if not isinstance(order, list):
         return result

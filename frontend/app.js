@@ -674,7 +674,7 @@ const VIEWS = {
             <div class="bar"><i style="width:${(100 * a[by]) / ma}%"></i></div></td><td class="num">${fmt(a[by])}</td></tr>`).join("")}
         </tbody></table></div></section>
       </div>`;
-    v.querySelectorAll("[data-by]").forEach((b) => b.addEventListener("click", () => { VIEWS.top.by = b.dataset.by; render(); }));
+    v.querySelectorAll("[data-by]").forEach((b) => b.addEventListener("click", () => { VIEWS.top.by = b.dataset.by; rerender(); }));
   },
 
   async time(v) {
@@ -718,7 +718,7 @@ const VIEWS = {
     if (g.genres.length) chart($("#gen"), { type: "bar",
       data: { labels: g.genres.map((x) => x.genre), datasets: [{ data: g.genres.map((x) => x.minutes), backgroundColor: css("--c2"), borderRadius: 3 }] },
       options: { indexAxis: "y", maintainAspectRatio: false, plugins: { legend: { display: false } },
-        onClick: (_, els) => { if (els[0]) { $("#f-genre").value = g.genres[els[0].index].genre; render(); } } } });
+        onClick: (_, els) => { if (els[0]) { $("#f-genre").value = g.genres[els[0].index].genre; rerender(); } } } });
   },
 
   async clock(v) {
@@ -770,7 +770,7 @@ const VIEWS = {
           <button class="btn small" data-i="${i}">Export list</button></div>
           <table><tbody>${pl.dead.map((t) => `<tr><td>${esc(t.track)}<div class="sub">${esc(t.artist)}</div></td></tr>`).join("")}</tbody></table></section>`).join("")
         : empty("No dead weight. Every playlist song has been played recently. (Did you upload Playlist1.json?)")}`;
-    $("#dw-days").addEventListener("change", (e) => { VIEWS.cleanup.days = +e.target.value; render(); });
+    $("#dw-days").addEventListener("change", (e) => { VIEWS.cleanup.days = +e.target.value; rerender(); });
     v.querySelectorAll("[data-i]").forEach((b) => b.addEventListener("click", () =>
       exportTracks(d[+b.dataset.i].dead, `dead-weight-${d[+b.dataset.i].playlist}.txt`)));
   },

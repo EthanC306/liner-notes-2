@@ -9,7 +9,6 @@ services:
       - path: .env
         required: false
     volumes: [appdata:/data]
-    extra_hosts: ["host.docker.internal:host-gateway"]  # lets the app reach Ollama on your machine
     restart: unless-stopped
 
   db:

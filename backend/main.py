@@ -21,6 +21,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 import auth
+import chat
 import enrich
 import recommend
 import spotify
@@ -258,6 +259,16 @@ def artist_search(q: str = "", genre: str | None = None, limit: int = 8, p=Depen
     if genre:
         stmt = stmt.where(Play.artist.in_(select(ArtistInfo.artist).where(ArtistInfo.genres.like(f"%{genre.lower().strip()}%"))))
     return [{"artist": a, "plays": n} for a, n in s.execute(stmt)]
+
+
+class ChatIn(BaseModel):
+    messages: list[dict]
+
+
+@app.post("/api/chat")
+def chat_route(body: ChatIn, p=Depends(profile), s=Depends(db)):
+    """Ask Claude about your listening; it answers from your plays and may open a page."""
+    return chat.run(s, p.id, body.messages)
 
 
 @app.get("/api/recommendations")

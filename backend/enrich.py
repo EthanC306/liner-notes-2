@@ -2,10 +2,8 @@
 
 Last.fm: artist genres (top tags), similar artists, artist top tracks.  Needs LASTFM_API_KEY.
 MusicBrainz: track release year.  No key; 1 request/sec limit.
-Ollama: optional local LLM.  OLLAMA_URL / OLLAMA_MODEL.
 Results are cached in artist_info / track_info so each lookup happens once.
 """
-import json
 import os
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -16,8 +14,6 @@ from sqlalchemy import func, select
 from db import ArtistInfo, ArtistTopTracks, Play, SessionLocal, TrackInfo
 
 LASTFM_KEY = os.getenv("LASTFM_API_KEY", "")
-OLLAMA_URL = os.getenv("OLLAMA_URL", "http://localhost:11434")
-OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "")  # empty = first installed model
 UA = {"User-Agent": "LinerNotes/0.1 (class project)"}
 JUNK_TAGS = {"seen live", "favorites", "favourite", "love", "awesome", "beautiful", "albums i own"}
 
@@ -112,36 +108,3 @@ def enrich_profile(profile_id: int, max_tracks: int = 150):
                 continue
             s.merge(TrackInfo(key=key, release_year=lookup_release_year(artist, track), looked_up=True))
             s.commit()
-
-
-def _first_model() -> str | None:
-    try:
-        models = httpx.get(f"{OLLAMA_URL}/api/tags", timeout=3).json().get("models", [])
-        return models[0]["name"] if models else None
-    except (httpx.HTTPError, ValueError):
-        return None
-
-
-def ollama(prompt: str, as_json: bool = False, temperature: float | None = None) -> str | None:
-    """Returns None if Ollama isn't running, so callers can fall back."""
-    model = OLLAMA_MODEL or _first_model()
-    if not model:
-        return None
-    body = {"model": model, "prompt": prompt, "stream": False}
-    if temperature is not None:
-        body["options"] = {"temperature": temperature}
-    if as_json:
-        body["format"] = "json"
-    try:
-        r = httpx.post(f"{OLLAMA_URL}/api/generate", json=body, timeout=90)
-        return r.json().get("response") if r.status_code == 200 else None
-    except httpx.HTTPError:
-        return None
-
-
-def ollama_json(prompt: str, temperature: float | None = None):
-    raw = ollama(prompt, as_json=True, temperature=temperature)
-    try:
-        return json.loads(raw) if raw else None
-    except json.JSONDecodeError:
-        return None

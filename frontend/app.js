@@ -899,13 +899,13 @@ const VIEWS = {
     });
     list.addEventListener("mousedown", (e) => { const li = e.target.closest("[data-pick]"); if (li) { e.preventDefault(); pick(li.dataset.pick); } });
     input.addEventListener("blur", () => { items = []; paint(); });
-    // Plain similarity results come back in well under a second; the local AI takes about a minute on a CPU.
+    // Plain similarity results come back in well under a second; Claude's notes take a few seconds more.
     // So show the plain list now and swap in the AI version when (and if) it arrives.
     const out = $("#dc-out", v);
     const basis = st.seeds.length ? `Similar to ${st.seeds.map(esc).join(", ")}.` : st.genre ? `Based on your ${esc(st.genre)} artists.` : "Based on what you play now.";
     const draw = (r, aiPending) => {
-      out.innerHTML = `<p class="muted">${basis} ${r.ai ? "Ranked and explained by the local AI, which can only pick from real similar-artist data."
-          : aiPending ? `Ranked by similarity. ${aiNote("The local AI is writing notes. They'll appear here in about a minute.")}`
+      out.innerHTML = `<p class="muted">${basis} ${r.ai ? "Ranked and explained by Claude, which can only pick from real similar-artist data."
+          : aiPending ? `Ranked by similarity. ${aiNote("Claude is writing notes. They'll appear here in a few seconds.")}`
           : "Ranked by similarity."}</p>
         ${r.items.length ? `<div class="grid">${r.items.map((c) => `<article class="ghost"><div class="artist-head">${avatar(c.artist)}<h3>${esc(c.artist)}</h3></div>
           <p>${esc(c.why)}</p>${c.tracks?.length ? `<p class="sub">Start with: ${c.tracks.map(esc).join(" · ")}</p>` : ""}
@@ -990,7 +990,7 @@ const VIEWS = {
       const wantAi = $("#mx-ai").checked;
       paint(wantAi);
       if (!wantAi) return;
-      // The local AI takes about a minute; the plain tape is already on screen, so swap the AI one in when it's ready.
+      // Claude takes a few seconds; the plain tape is already on screen, so swap the AI one in when it's ready.
       const smart = await api(`${base}&ai=true`).catch(() => null);
       if (mine !== drawSeq || !$("#mx-out")?.isConnected) return;  // sliders moved or you left the page
       if (smart?.ai) tape = smart;
@@ -998,7 +998,7 @@ const VIEWS = {
     };
     let drawSeq = 0;
     const paint = (aiPending) => {
-      $("#mx-out").innerHTML = `${aiPending ? `<p class="muted">${aiNote("Here's the tape. The local AI is writing liner notes, which take about a minute.")}</p>` : ""}
+      $("#mx-out").innerHTML = `${aiPending ? `<p class="muted">${aiNote("Here's the tape. Claude is writing liner notes, which take a few seconds.")}</p>` : ""}
         ${cassette(tape.title, tape.tracks, tape.ai ? "liner notes by AI" : "")}
         <div class="toolbar"><button class="btn primary" id="mx-copy">Copy to Spotify</button>
           <button class="btn" id="mx-save">Save &amp; get share link</button></div>
@@ -1102,11 +1102,86 @@ async function claimSpotifyLogin() {
   } catch (e) { toast(e.message); }
 }
 
+// ---------- Chat with your data ----------
+// Claude answers from your plays (server-side tools); the conversation lives in this tab only.
+const chatHistory = [];
+
+// Small, safe Markdown: everything is escaped first, then bold / code / lists / tables / paragraphs.
+function md(src) {
+  const inline = (s) => esc(s).replace(/\*\*(.+?)\*\*/g, "<b>$1</b>").replace(/`([^`]+)`/g, "<code>$1</code>")
+    .replace(/(^|[^*])\*([^*\n]+)\*/g, "$1<i>$2</i>");
+  const out = [], lines = String(src).replace(/\r/g, "").split("\n");
+  for (let i = 0; i < lines.length;) {
+    const l = lines[i];
+    if (/^\s*\|.*\|\s*$/.test(l)) {  // table
+      const rows = [];
+      while (i < lines.length && /^\s*\|.*\|\s*$/.test(lines[i])) rows.push(lines[i++]);
+      const cells = (r) => r.trim().replace(/^\||\|$/g, "").split("|").map((c) => c.trim());
+      const body = rows.filter((r) => !/^\s*\|[\s:|-]+\|\s*$/.test(r));
+      const [head, ...rest] = body;
+      out.push(`<table><thead><tr>${cells(head).map((c) => `<th>${inline(c)}</th>`).join("")}</tr></thead><tbody>${
+        rest.map((r) => `<tr>${cells(r).map((c) => `<td>${inline(c)}</td>`).join("")}</tr>`).join("")}</tbody></table>`);
+    } else if (/^\s*([-*]|\d+\.)\s+/.test(l)) {  // list
+      const ordered = /^\s*\d+\./.test(l), items = [];
+      while (i < lines.length && /^\s*([-*]|\d+\.)\s+/.test(lines[i])) items.push(lines[i++].replace(/^\s*([-*]|\d+\.)\s+/, ""));
+      const tag = ordered ? "ol" : "ul";
+      out.push(`<${tag}>${items.map((x) => `<li>${inline(x)}</li>`).join("")}</${tag}>`);
+    } else if (!l.trim()) { i++; }
+    else {  // paragraph (headings become bold lines)
+      const para = [];
+      while (i < lines.length && lines[i].trim() && !/^\s*(\||[-*]\s|\d+\.\s)/.test(lines[i])) para.push(lines[i++].replace(/^#+\s*(.*)$/, "**$1**"));
+      out.push(`<p>${para.map(inline).join("<br>")}</p>`);
+    }
+  }
+  return out.join("");
+}
+
+function initChat() {
+  const panel = $("#chat"), fab = $("#chat-fab"), log = $("#chat-log"), form = $("#chat-form"), input = $("#chat-input");
+  const open = () => { panel.hidden = false; fab.setAttribute("aria-expanded", "true"); input.focus(); };
+  const close = () => { panel.hidden = true; fab.setAttribute("aria-expanded", "false"); fab.focus(); };
+  fab.addEventListener("click", open);
+  $("#chat-open-side").addEventListener("click", open);
+  $("#chat-close").addEventListener("click", close);
+  panel.addEventListener("keydown", (e) => { if (e.key === "Escape") close(); });
+  const add = (cls, html) => {
+    const d = document.createElement("div"); d.className = `msg ${cls}`; d.innerHTML = html;
+    log.append(d); log.scrollTop = log.scrollHeight; return d;
+  };
+  const ask = async (q) => {
+    q = q.trim(); if (!q) return;
+    $(".chat-hello", log)?.remove();
+    add("user", esc(q));
+    chatHistory.push({ role: "user", content: q });
+    const wait = add("bot", '<span class="typing" aria-label="Thinking"><i></i><i></i><i></i></span>');
+    $("#chat-send").disabled = true;
+    try {
+      const r = await api("/api/chat", { method: "POST", headers: { "Content-Type": "application/json" },
+                                         body: JSON.stringify({ messages: chatHistory }) });
+      chatHistory.push({ role: "assistant", content: r.reply });
+      wait.innerHTML = md(r.reply) + r.actions.filter((a) => a.type === "open")
+        .map((a) => `<span class="opened">Opened ${esc(a.label)} →</span>`).join("<br>");
+      const go = r.actions.find((a) => a.type === "open");
+      if (go) navigate(go.path);
+    } catch (e) {
+      chatHistory.pop();  // let them ask again
+      wait.classList.add("error"); wait.textContent = e.message || "Something went wrong. Try again.";
+    }
+    $("#chat-send").disabled = false;
+    log.scrollTop = log.scrollHeight;
+  };
+  form.addEventListener("submit", (e) => { e.preventDefault(); const q = input.value; input.value = ""; input.style.height = ""; ask(q); });
+  input.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); form.requestSubmit(); } });
+  input.addEventListener("input", () => { input.style.height = ""; input.style.height = `${Math.min(input.scrollHeight, 120)}px`; });
+  log.addEventListener("click", (e) => { const b = e.target.closest(".chat-try .btn"); if (b) ask(b.textContent); });
+}
+
 // ---------- Boot ----------
 ["f-start", "f-end", "f-genre"].forEach((id) => $("#" + id).addEventListener("change", rerender));
 (async () => {
   await claimSpotifyLogin();  // before initLanding, so its Spotify toast sees the rest of the query
   initLanding();
+  initChat();
   const sharedSlug = new URLSearchParams(location.search).get("mixtape");
   if (sharedSlug) showShared(sharedSlug);
   else route();

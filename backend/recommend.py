@@ -2,7 +2,7 @@
 
 Candidates always come from real similarity data (Last.fm similar artists, cached in
 artist_info). The LLM may only reorder and explain that list; anything it returns that
-isn't in the list is dropped. With Ollama off, plain similarity scores are used.
+isn't in the list is dropped. Without ANTHROPIC_API_KEY, plain similarity scores are used.
 """
 import json
 import re
@@ -13,6 +13,7 @@ from datetime import timedelta
 from sqlalchemy import func, select
 
 import enrich
+import llm
 import stats
 from db import ArtistInfo, Play
 
@@ -65,8 +66,8 @@ def candidates(s, pid, n=15, seeds=None, genre=None):
     return [{"artist": names[k], "score": sc, "because": because[k][:3]} for k, sc in score.most_common(n)]
 
 
-# Finished AI answers, keyed by profile + exactly what the model was shown. A CPU-only local model takes about a
-# minute per answer, so revisiting the same picks should never pay that twice. One server process: memory is enough.
+# Finished AI answers, keyed by profile + exactly what the model was shown. A Claude call costs money and a few
+# seconds, so revisiting the same picks should never pay that twice. One server process: memory is enough.
 _AI_CACHE: dict[str, tuple[float, object]] = {}
 AI_CACHE_TTL = 6 * 3600
 
@@ -111,7 +112,7 @@ def recommend(s, pid, use_ai=True, seeds=None, genre=None):
         "- One sentence, under 25 words.\n"
         'Reply as JSON: {"picks": [{"index": <number>, "artist": "<exact name>", "why": "<sentence>"}]}'
     )
-    out = _ai_cached(["recommend", pid, prompt], lambda: enrich.ollama_json(prompt, temperature=0.2))
+    out = _ai_cached(["recommend", pid, prompt], lambda: llm.ask_json(prompt))
     picks = out.get("picks") if isinstance(out, dict) else None
     if not isinstance(picks, list):
         return {"items": cands, "ai": False}
@@ -173,7 +174,7 @@ def summary(s, pid):
         "eras": [e["headline"] for e in era_list],
         "ghosts": [g["artist"] for g in ghost_list],
     }
-    text = enrich.ollama(
+    text = llm.ask_text(
         "Write a short, warm, slightly funny 'liner notes' paragraph (90-130 words, second person) "
         f"about this person's music history. Use only these facts, invent nothing:\n{facts}")
     if text:
@@ -214,7 +215,7 @@ def mixtape(s, pid, length=15, months_gone=6, use_ai=True, fresh=3):
 
     listing = "\n".join(f"{i}. \"{t['track']}\" by {t['artist']} (peaked {t['era']}, {t['plays']} plays, "
                         f"last played {t['days_gone']} days ago)" for i, t in enumerate(tracks))
-    out = _ai_cached(["mixtape", pid, listing], lambda: enrich.ollama_json(
+    out = _ai_cached(["mixtape", pid, listing], lambda: llm.ask_json(
         "You are making a mixtape of songs this listener loved but forgot. Use ONLY these tracks, by number:\n"
         f"{listing}\n\nOrder ALL of them so the tape flows well, and write a short, warm liner note (max 20 words) "
         "for each using only the facts given. Also give the tape a short title. Reply as JSON: "

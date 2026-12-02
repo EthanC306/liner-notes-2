@@ -131,6 +131,7 @@
     <aside class="sidebar">
       <a class="side-logo" href="/home" data-link>Liner Notes</a>
       <nav class="side-nav" id="side-nav" aria-label="Sections"></nav>
+      <button class="side-chat" id="chat-open-side" type="button">Ask your data</button>
       <a class="side-exit" href="/" data-link>&larr; Main page</a>
     </aside>
 
@@ -155,6 +156,30 @@
 
       <main id="view" class="view"></main>
     </div>
+
+    <!-- Chat with your data: Claude answers from your plays -->
+    <button class="chat-fab" id="chat-fab" type="button" aria-controls="chat" aria-expanded="false">Ask your data</button>
+    <section class="chat" id="chat" aria-label="Chat with your listening history" hidden>
+      <header class="chat-head">
+        <div><p class="kicker">Ask your data</p><h2>What do you want to know?</h2></div>
+        <button class="chat-x" id="chat-close" type="button" aria-label="Close chat">&times;</button>
+      </header>
+      <div class="chat-log" id="chat-log" role="log" aria-live="polite">
+        <div class="chat-hello">
+          <p class="muted">Ask anything about your listening. Try:</p>
+          <div class="chat-try">
+            <button type="button" class="btn small">How many times did I play my top song this year?</button>
+            <button type="button" class="btn small">What was I stuck on repeat in summer 2022?</button>
+            <button type="button" class="btn small">Which day of the week do I listen most?</button>
+            <button type="button" class="btn small">Show me my ghosts</button>
+          </div>
+        </div>
+      </div>
+      <form class="chat-form" id="chat-form">
+        <textarea id="chat-input" rows="1" placeholder="Ask about a song, artist, date…" aria-label="Your question" required></textarea>
+        <button class="btn primary" id="chat-send" type="submit">Ask</button>
+      </form>
+    </section>
   </div>
 
   <!-- Shared mixtape (public link) -->

@@ -10,7 +10,8 @@ from pathlib import Path
 
 import pytest
 
-os.environ.setdefault("OLLAMA_URL", "http://127.0.0.1:1")  # never hit a real LLM in tests
+os.environ["ANTHROPIC_API_KEY"] = ""  # never call Claude in tests
+os.environ["CLAUDE_LOCAL"] = ""  # and never use the local Claude Code login either
 ROOT = Path(__file__).resolve().parent.parent
 os.environ.setdefault("DATABASE_URL", f"sqlite:///{ROOT / 'tests' / 'test.db'}")
 sys.path.insert(0, str(ROOT / "backend"))
@@ -107,10 +108,10 @@ def test_mixtape(client, keys):
 
 
 def test_mixtape_ai_cannot_invent(monkeypatch):
-    import enrich, recommend
+    import llm, recommend
     from db import SessionLocal, Profile
     from sqlalchemy import select
-    monkeypatch.setattr(enrich, "ollama_json", lambda prompt: {
+    monkeypatch.setattr(llm, "ask_json", lambda prompt: {
         "title": "Ghosts of 2022", "order": [{"index": 1, "note": "the good one"}, {"index": 99, "note": "fake"},
                                             {"index": "0", "note": "bad type"}]})
     with SessionLocal() as s:

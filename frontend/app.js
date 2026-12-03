@@ -8,7 +8,7 @@ let key = null;
 let charts = [];
 
 function getKey() { try { return localStorage.getItem(KEY_STORE); } catch { return null; } }
-function setKey(k) { key = k; try { k ? localStorage.setItem(KEY_STORE, k) : localStorage.removeItem(KEY_STORE); } catch {} }
+function setKey(k) { if (k !== key) resetChat(); key = k; try { k ? localStorage.setItem(KEY_STORE, k) : localStorage.removeItem(KEY_STORE); } catch {} }
 
 function toast(msg) {
   const t = $("#toast");
@@ -1104,7 +1104,9 @@ async function claimSpotifyLogin() {
 
 // ---------- Chat with your data ----------
 // Claude answers from your plays (server-side tools); the conversation lives in this tab only.
+// It is cleared whenever the account changes (log in, log out, guest, delete), so no one sees another account's chat.
 const chatHistory = [];
+let chatGen = 0, resetChat = () => {};
 
 // Small, safe Markdown: everything is escaped first, then bold / code / lists / tables / paragraphs.
 function md(src) {
@@ -1144,6 +1146,12 @@ function initChat() {
   $("#chat-open-side").addEventListener("click", open);
   $("#chat-close").addEventListener("click", close);
   panel.addEventListener("keydown", (e) => { if (e.key === "Escape") close(); });
+  const hello = log.innerHTML;
+  resetChat = () => {
+    chatGen++;  // answers still on the way belong to the old account: drop them
+    chatHistory.length = 0; log.innerHTML = hello; input.value = ""; panel.hidden = true;
+    fab.setAttribute("aria-expanded", "false"); $("#chat-send").disabled = false;
+  };
   const add = (cls, html) => {
     const d = document.createElement("div"); d.className = `msg ${cls}`; d.innerHTML = html;
     log.append(d); log.scrollTop = log.scrollHeight; return d;
@@ -1155,15 +1163,18 @@ function initChat() {
     chatHistory.push({ role: "user", content: q });
     const wait = add("bot", '<span class="typing" aria-label="Thinking"><i></i><i></i><i></i></span>');
     $("#chat-send").disabled = true;
+    const gen = chatGen;
     try {
       const r = await api("/api/chat", { method: "POST", headers: { "Content-Type": "application/json" },
                                          body: JSON.stringify({ messages: chatHistory }) });
+      if (gen !== chatGen) return;
       chatHistory.push({ role: "assistant", content: r.reply });
       wait.innerHTML = md(r.reply) + r.actions.filter((a) => a.type === "open")
         .map((a) => `<span class="opened">Opened ${esc(a.label)} →</span>`).join("<br>");
       const go = r.actions.find((a) => a.type === "open");
       if (go) navigate(go.path);
     } catch (e) {
+      if (gen !== chatGen) return;
       chatHistory.pop();  // let them ask again
       wait.classList.add("error"); wait.textContent = e.message || "Something went wrong. Try again.";
     }

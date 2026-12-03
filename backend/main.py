@@ -15,7 +15,9 @@ import secrets
 from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, Header, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse, PlainTextResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from typing import Literal
+
+from pydantic import BaseModel, Field
 from sqlalchemy import case, delete, func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -261,14 +263,22 @@ def artist_search(q: str = "", genre: str | None = None, limit: int = 8, p=Depen
     return [{"artist": a, "plays": n} for a, n in s.execute(stmt)]
 
 
+class ChatMsg(BaseModel):
+    role: Literal["user", "assistant"]
+    content: str = Field(min_length=1, max_length=8000)
+
+
 class ChatIn(BaseModel):
-    messages: list[dict]
+    messages: list[ChatMsg] = Field(min_length=1, max_length=40)
 
 
 @app.post("/api/chat")
 def chat_route(body: ChatIn, p=Depends(profile), s=Depends(db)):
     """Ask Claude about your listening; it answers from your plays and may open a page."""
-    return chat.run(s, p.id, body.messages)
+    msgs = [m.model_dump() for m in body.messages]
+    if msgs[-1]["role"] != "user":
+        raise HTTPException(422, "The last message must be a question.")
+    return chat.run(s, p.id, msgs)
 
 
 @app.get("/api/recommendations")

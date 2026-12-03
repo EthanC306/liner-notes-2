@@ -34,7 +34,8 @@ jobs:
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
-            type=raw,value=latest
+            # A tag with a suffix (v1.2.0-claude) is a pre-release: it never moves :latest.
+            type=raw,value=latest,enable=${{ !contains(github.ref_name, '-') }}
 
       - uses: docker/build-push-action@v6
         with:
@@ -47,6 +48,7 @@ jobs:
       - uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
           body: |
             ```bash
             docker run -p 8000:8000 ghcr.io/ethanc306/liner-notes-2:${{ steps.meta.outputs.version }}

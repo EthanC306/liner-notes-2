@@ -7,7 +7,6 @@
 """
 import argparse
 import hashlib
-import io
 import json
 import random
 import sys
@@ -72,12 +71,14 @@ FRIEND = {
 SKIPPY = {("Thnks fr th Mmrs", "Fall Out Boy"), ("Creep", "Radiohead"), ("Let It Be", "The Beatles")}
 
 
+# MD5 only turns a name into stable made-up data here (fake track URIs and lengths); nothing relies on it being
+# hard to reverse, so it's marked usedforsecurity=False (which also lets it run on FIPS-mode Python builds).
 def uri(track, artist):
-    return "spotify:track:" + hashlib.md5(f"{artist}|{track}".encode()).hexdigest()[:22]
+    return "spotify:track:" + hashlib.md5(f"{artist}|{track}".encode(), usedforsecurity=False).hexdigest()[:22]
 
 
 def track_length(track, artist):
-    return 170_000 + int(hashlib.md5(f"{track}{artist}".encode()).hexdigest(), 16) % 120_000
+    return 170_000 + int(hashlib.md5(f"{track}{artist}".encode(), usedforsecurity=False).hexdigest(), 16) % 120_000
 
 
 DEEP_CUTS = [("Fleetwood Mac", "Songbird"), ("Radiohead", "True Love Waits"), ("Frank Ocean", "Godspeed"),
@@ -133,15 +134,16 @@ def gen_playlists(rng):
 
 def seed_db():
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "backend"))
-    from db import ArtistInfo, SessionLocal, TrackInfo, init_db
+    from db import ArtistInfo, SessionLocal, TrackInfo, init_db, upsert
     init_db()
+    # Upserts, not merge(): several containers starting at once against one database all seed the same rows.
+    artists = [{"artist": a, "genres": g, "similar": sim, "looked_up": True} for a, (g, sim, _) in CATALOG.items()]
+    artists += [{"artist": a, "genres": g, "similar": "", "looked_up": True} for a, g in SIMILAR_EXTRA.items()]
+    tracks = [{"key": f"{a}\t{t}", "release_year": y, "looked_up": True}
+              for a, (_, _, songs) in CATALOG.items() for t, y in songs]
     with SessionLocal() as s:
-        for artist, (genres, similar, tracks) in CATALOG.items():
-            s.merge(ArtistInfo(artist=artist, genres=genres, similar=similar, looked_up=True))
-            for t, y in tracks:
-                s.merge(TrackInfo(key=f"{artist}\t{t}", release_year=y, looked_up=True))
-        for artist, genres in SIMILAR_EXTRA.items():
-            s.merge(ArtistInfo(artist=artist, genres=genres, similar="", looked_up=True))
+        upsert(s, ArtistInfo, artists)
+        upsert(s, TrackInfo, tracks)
         s.commit()
     print("Seeded metadata cache.")
 
@@ -151,7 +153,7 @@ if __name__ == "__main__":
     ap.add_argument("--friend", action="store_true")
     ap.add_argument("--seed-db", action="store_true")
     args = ap.parse_args()
-    rng = random.Random(7 if args.friend else 42)
+    rng = random.Random(7 if args.friend else 42)  # reproducible sample data  # nosec B311
     plays = gen_plays(FRIEND if args.friend else YOU, rng)
     out = Path("friend_export.zip" if args.friend else "sample_export.zip")
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:

@@ -1,0 +1,316 @@
+"""Concurrent writers, on the database the suite runs on (SQLite, or Postgres with TEST_DATABASE_URL; CI runs both).
+
+Each test releases its writers at the same instant (a barrier) and repeats a few rounds, so an interleaving that
+breaks things shows up reliably. Every case here failed before the fix it guards:
+
+* Uploads to one profile are stored one at a time (db.lock_profile). On Postgres, two uploads with overlapping
+  plays deadlocked (a 500), and two uploads with different plays both kept their copy of the playlists.
+* The shared caches (artist photos, top tracks, genres, release years) are written with an upsert. Session.merge()
+  reads, then inserts, so two people caching the same artist at once made one request fail (a 500, either database).
+* Erasing an account while an upload was being stored deadlocked on Postgres (so the erasure failed) and failed
+  the upload with a foreign-key error on SQLite. Now the upload either finishes first and is erased along with
+  the rest, or gets a clean 409.
+* Per-profile caps (mixtapes, local tags) hold exactly when many saves arrive at once.
+"""
+from __future__ import annotations
+
+import json
+import threading
+import uuid
+from datetime import datetime
+
+import pytest
+from fastapi import HTTPException
+from sqlalchemy import func, select
+
+import auth
+import enrich
+import main
+import spotify
+from config import settings
+from db import (Account, ArtistImage, ArtistInfo, ArtistTopTracks, LocalTag, Mixtape, Play, PlaylistTrack, Profile,
+                SessionLocal, TrackInfo, delete_profile)
+from helpers import BASIC_NAME, basic_rows, upload_files
+from parser import parse_export
+
+ROUNDS = 4
+PHOTO = "https://i.scdn.co/image/ab6761610000e5eb0123456789abcdef01234567"
+
+
+# ---------- helpers ----------
+def race(*jobs) -> list[BaseException]:
+    """Run each job(barrier) in its own thread; they wait at the barrier and go together. Returns what they raised."""
+    barrier, errors = threading.Barrier(len(jobs)), []
+
+    def run(job):
+        try:
+            job(barrier)
+        except BaseException as e:  # collected for the test's assertion
+            errors.append(e)
+
+    threads = [threading.Thread(target=run, args=(job,)) for job in jobs]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(120)
+    assert not any(t.is_alive() for t in threads), "a writer is stuck"
+    return errors
+
+
+def new_profile() -> int:
+    with SessionLocal() as s:
+        profile = Profile(name="Racer", share_code=auth.new_share_code())
+        s.add(profile)
+        s.commit()
+        return profile.id
+
+
+def count(model, **where) -> int:
+    with SessionLocal() as s:
+        return s.scalar(select(func.count()).select_from(model).filter_by(**where))
+
+
+def plays(n: int, *, artist: str = "Band", start: datetime = datetime(2024, 1, 1)) -> list[dict]:
+    """`n` different plays, as parse_export returns them."""
+    parsed, _, _ = parse_export([(BASIC_NAME, json.dumps(basic_rows(n, artist=artist, start=start, songs=n)).encode())])
+    assert len(parsed) == n
+    return parsed
+
+
+PLAYLISTS = [{"playlist": "Road trip", "track": f"Song {i}", "artist": "Band", "album": "", "uri": None}
+             for i in range(300)]
+
+
+def store(pid: int, rows: list[dict], playlists: list[dict] = (), *, extended: bool = False):
+    """A job that stores an upload into profile `pid`, the way POST /api/upload does once the files are parsed."""
+    def job(barrier):
+        with SessionLocal() as s:
+            profile = s.get(Profile, pid)
+            s.commit()  # like _ingest: no transaction is held while the files are parsed
+            barrier.wait()
+            main.store_history(s, profile, rows, list(playlists), extended)
+            s.commit()
+    return job
+
+
+def state(pid: int) -> tuple[int, int, bool]:
+    """(plays, playlist tracks, has_extended) of a profile."""
+    with SessionLocal() as s:
+        return count(Play, profile_id=pid), count(PlaylistTrack, profile_id=pid), bool(s.get(Profile, pid).has_extended)
+
+
+# ---------- uploads ----------
+def test_overlapping_uploads_to_one_profile_merge_without_deadlocking():
+    rows = plays(3000)
+    for _ in range(ROUNDS):
+        pid = new_profile()
+        assert race(store(pid, rows), store(pid, rows[::-1])) == []
+        assert count(Play, profile_id=pid) == 3000  # merged: none lost, none twice
+
+
+def test_concurrent_uploads_replace_the_playlists_rather_than_doubling_them():
+    for _ in range(ROUNDS):
+        pid = new_profile()
+        first, second = plays(1500), plays(1500, start=datetime(2022, 1, 1))  # different plays, same playlists
+        assert race(store(pid, first, PLAYLISTS), store(pid, second, PLAYLISTS)) == []
+        assert count(PlaylistTrack, profile_id=pid) == len(PLAYLISTS)
+        assert count(Play, profile_id=pid) == 3000
+
+
+def test_erasing_an_account_while_its_upload_is_stored():
+    """Either order is fine; a deadlock, a foreign-key error or rows left behind is not."""
+    for _ in range(ROUNDS * 2):
+        pid = new_profile()
+        store(pid, plays(500), PLAYLISTS)(threading.Barrier(1))
+
+        def erase(barrier, pid=pid):
+            with SessionLocal() as s:
+                barrier.wait()
+                delete_profile(s, pid)
+                s.commit()
+
+        errors = race(store(pid, plays(4000, start=datetime(2021, 1, 1)), PLAYLISTS), erase)
+        assert all(isinstance(e, HTTPException) and e.status_code == 409 for e in errors), errors
+        assert count(Profile, id=pid) == count(Play, profile_id=pid) == count(PlaylistTrack, profile_id=pid) == 0
+
+
+@pytest.mark.parametrize("again", [True, False], ids=["same-export-again", "new-plays"])
+def test_reset_and_upload_at_once_leave_a_consistent_profile(again):
+    """As if one ran after the other: the (extended) upload is all there, or all gone.
+
+    Interleaved, the same export uploaded again deadlocked with the reset on Postgres (the upload waited on plays
+    the reset was deleting, the reset on the profile row the upload held), and a reset could leave the upload's
+    plays in place while marking the profile as having no extended history."""
+    rows = plays(2000)
+    for _ in range(ROUNDS):
+        pid = new_profile()
+        store(pid, rows if again else plays(300, start=datetime(2020, 1, 1)), PLAYLISTS, extended=again)(
+            threading.Barrier(1))
+
+        def reset(barrier, pid=pid):
+            with SessionLocal() as s:
+                profile = s.get(Profile, pid)
+                s.commit()
+                barrier.wait()
+                main.reset_history(profile=profile, s=s)
+
+        assert race(store(pid, rows, PLAYLISTS, extended=True), reset) == []
+        assert state(pid) in {(0, 0, False), (2000, 300, True)}
+
+
+def test_a_spotify_snapshot_and_an_upload_at_once_replace_the_playlists_once():
+    """Both replace the profile's playlists; interleaved, both copies survived."""
+    snapshot = {"top": {}, "recent": [], "playlists": []}
+    from_spotify = [{**t, "playlist": "From Spotify"} for t in PLAYLISTS]
+    for _ in range(ROUNDS * 3):
+        pid = new_profile()
+
+        def connect(barrier, pid=pid):
+            with SessionLocal() as s:
+                barrier.wait()
+                spotify._save_snapshot(s, pid, snapshot, from_spotify)
+                s.commit()
+
+        # A small upload, so both reach their playlist replacement at about the same moment.
+        assert race(store(pid, plays(5), PLAYLISTS), connect) == []
+        assert count(PlaylistTrack, profile_id=pid) == len(PLAYLISTS)
+
+
+def test_an_upload_reports_extended_history_another_upload_just_added():
+    """The flag is read again under the lock, so the answer reflects the profile, not the request's first look."""
+    pid = new_profile()
+    with SessionLocal() as s:
+        profile = s.get(Profile, pid)  # loaded before the other upload finishes
+        s.commit()
+        store(pid, plays(10), extended=True)(threading.Barrier(1))
+        main.store_history(s, profile, plays(10, start=datetime(2022, 1, 1)), [], False)
+        s.commit()
+        assert profile.has_extended
+    assert state(pid) == (20, 0, True)
+
+
+def test_an_upload_to_an_account_erased_meanwhile_gets_a_clean_409(client, user, monkeypatch):
+    """Through the API: the account is erased (from another tab, say) while the upload is being parsed."""
+    with SessionLocal() as s:
+        pid = s.scalar(select(Account.profile_id).where(Account.email == user["email"]))
+    real_parse = main.parse_export
+
+    def parse_then_erase(blobs):
+        parsed = real_parse(blobs)
+        with SessionLocal() as s:
+            delete_profile(s, pid)
+            s.commit()
+        return parsed
+
+    monkeypatch.setattr(main, "parse_export", parse_then_erase)
+    r = client.post("/api/upload", files=upload_files(basic_rows(50)))
+    assert r.status_code == 409 and "deleted" in r.json()["detail"]
+    assert count(Profile, id=pid) == count(Play, profile_id=pid) == 0
+    assert client.get("/api/me").status_code == 401  # its sessions went with it
+
+
+# ---------- shared caches ----------
+@pytest.fixture
+def lookups(monkeypatch):
+    """Every outside lookup answered at once, the same way each time."""
+    monkeypatch.setattr(spotify, "app_token", lambda: "token")
+    monkeypatch.setattr(spotify, "find_artist_image", lambda token, name: (True, PHOTO))
+    monkeypatch.setattr(settings, "lastfm_api_key", "test-key")
+    monkeypatch.setattr(settings, "musicbrainz_enabled", True)
+    monkeypatch.setattr(enrich, "_fetch_top_tracks", lambda artist: ["Hit", "Deep cut"])
+    monkeypatch.setattr(enrich, "lookup_artist", lambda name: ("indie rock", "Someone Else"))
+    monkeypatch.setattr(enrich, "lookup_release_year", lambda artist, track: 1999)
+
+
+def snapshot_job(names):
+    def job(barrier):
+        pid = new_profile()
+        snapshot = {"top": {"long_term": {"tracks": [], "artists": [{"artist": n, "image": PHOTO} for n in names]}},
+                    "recent": [], "playlists": []}
+        with SessionLocal() as s:
+            barrier.wait()
+            spotify._save_snapshot(s, pid, snapshot, [])
+            s.commit()
+    return job
+
+
+def photo_job(names):
+    def job(barrier):
+        with SessionLocal() as s:
+            barrier.wait()
+            assert spotify.artist_images(s, names) == dict.fromkeys(names, PHOTO)
+    return job
+
+
+def top_tracks_job(names):
+    def job(barrier):
+        with SessionLocal() as s:
+            barrier.wait()
+            assert enrich.top_tracks_many(s, names) == {n: ["Hit", "Deep cut"] for n in names}
+    return job
+
+
+def enrichment_job(names):
+    def job(barrier):
+        pid = new_profile()  # each racer enriches its own profile, which played the same music
+        with SessionLocal() as s:
+            rows = [p for n in names for p in plays(1, artist=n)]
+            main.store_history(s, s.get(Profile, pid), rows, [], False)
+            s.commit()
+        barrier.wait()
+        enrich.enrich_profile(pid)
+    return job
+
+
+@pytest.mark.parametrize("make_job,model,key", [
+    (snapshot_job, ArtistImage, lambda n: {"artist": n}),  # Spotify logins seed the photo cache...
+    (photo_job, ArtistImage, lambda n: {"artist": n}),  # ...and so do photo lookups for the charts
+    (top_tracks_job, ArtistTopTracks, lambda n: {"artist": n}),  # recommendations
+    (enrichment_job, ArtistInfo, lambda n: {"artist": n}),  # the background enricher: genres...
+    (enrichment_job, TrackInfo, lambda n: {"key": f"{n}\tSong 0"}),  # ...and release years
+], ids=["snapshot", "photos", "top-tracks", "genres", "years"])
+def test_shared_caches_take_the_same_key_from_many_requests_at_once(lookups, make_job, model, key):
+    for _ in range(ROUNDS):
+        names = [f"Popular Artist {uuid.uuid4().hex[:8]}" for _ in range(25)]
+        assert race(*(make_job(names) for _ in range(3))) == []
+        assert [count(model, **key(n)) for n in names] == [1] * len(names)
+
+
+def test_shared_cache_rows_are_updated_in_place(lookups, monkeypatch):
+    """An upsert updates a cached row; it doesn't fail on it or leave the old value."""
+    names = [f"Cached Artist {uuid.uuid4().hex[:8]}"]
+    snapshot_job(names)(threading.Barrier(1))
+    newer = PHOTO.replace("0123", "4567")
+    snapshot = {"top": {"long_term": {"tracks": [], "artists": [{"artist": names[0], "image": newer}]}},
+                "recent": [], "playlists": []}
+    with SessionLocal() as s:
+        spotify._save_snapshot(s, new_profile(), snapshot, [])
+        s.commit()
+        assert s.get(ArtistImage, names[0]).url == newer
+
+
+# ---------- per-profile caps ----------
+def saver(pid: int, save):
+    def job(barrier):
+        with SessionLocal() as s:
+            profile = s.get(Profile, pid)
+            s.commit()
+            barrier.wait()
+            save(profile, s)
+    return job
+
+
+@pytest.mark.parametrize("cap,model,save", [
+    ("MAX_MIXTAPES", Mixtape, lambda profile, s: main.mixtape_save(
+        main.MixtapeIn(title="Mix", tracks=[{"track": "Song", "artist": "Band"}]), profile=profile, s=s)),
+    ("MAX_LOCAL_TAGS", LocalTag, lambda profile, s: main.local_add(
+        main.LocalIn(artist="Band", city="Athens"), profile=profile, s=s)),
+], ids=["mixtapes", "local-tags"])
+def test_per_profile_caps_hold_under_concurrent_saves(monkeypatch, cap, model, save):
+    monkeypatch.setattr(main, cap, 5)
+    for _ in range(ROUNDS):
+        pid = new_profile()
+        errors = race(*(saver(pid, save) for _ in range(12)))
+        assert count(model, profile_id=pid) == 5
+        assert len(errors) == 7 and all(isinstance(e, HTTPException) and e.status_code == 409 for e in errors), errors
+

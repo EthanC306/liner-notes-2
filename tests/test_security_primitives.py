@@ -229,7 +229,9 @@ def test_policy_never_crashes(password):
 
 
 # ---------- input cleaning ----------
-FORBIDDEN = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff\ufffe\uffff]")
+# Written out separately from validation._STRIP, so a mistake there can't hide here.
+FORBIDDEN = {chr(cp) for cp in [*range(0x00, 0x09), 0x0B, 0x0C, *range(0x0E, 0x20), *range(0x7F, 0xA0), 0x200E, 0x200F,
+                                *range(0x202A, 0x202F), *range(0x2066, 0x206A), 0xFEFF, 0xFFFE, 0xFFFF]}
 
 
 @given(st.text(), st.integers(min_value=0, max_value=400))
@@ -237,7 +239,7 @@ FORBIDDEN = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u200e\u200f\u202a-\
 def test_clean_text_properties(value, max_len):
     out = validation.clean_text(value, max_len)
     assert len(out) <= max_len
-    assert not FORBIDDEN.search(out)
+    assert not FORBIDDEN & set(out)
     assert "\n" not in out and "\r" not in out and "\t" not in out
     assert out == out.strip()
 

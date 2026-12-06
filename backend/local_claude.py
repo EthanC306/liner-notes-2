@@ -1,26 +1,36 @@
 """Local mode: use the Claude Code CLI (`claude -p`) and its existing login instead of an API key.
 
 For running Liner Notes on your own machine only. Turn it on with CLAUDE_LOCAL=1 in .env. It uses whatever
-account `claude` is logged into, counts against that plan's limits, and must not back a hosted, multi-user app.
-No credentials are read or stored here: the CLI handles its own login.
+account `claude` is logged into, counts against that plan's limits, and must not back a hosted, multi-user app
+(config.py refuses CLAUDE_LOCAL in production). No credentials are read or stored here: the CLI handles its own
+login, and the app's own secrets (Spotify, SMTP, Last.fm, database) are kept out of the CLI's environment.
 """
 import json
 import logging
 import os
 import shutil
-import subprocess
+import subprocess  # runs the local `claude` CLI, development only  # nosec B404
 import sys
 import tempfile
 from pathlib import Path
+
+from config import settings
 
 log = logging.getLogger(__name__)
 
 BACKEND = Path(__file__).resolve().parent
 TIMEOUT = 180
+# The app's credentials: the CLI doesn't need them, so it doesn't get them.
+_APP_SECRETS = {"SPOTIFY_CLIENT_ID", "SPOTIFY_CLIENT_SECRET", "SMTP_USERNAME", "SMTP_PASSWORD", "LASTFM_API_KEY",
+                "DATABASE_URL"}
 
 
 def enabled() -> bool:
-    return os.getenv("CLAUDE_LOCAL", "").lower() in ("1", "true", "yes") and shutil.which("claude") is not None
+    return settings.claude_local and shutil.which("claude") is not None
+
+
+def _child_env() -> dict[str, str]:
+    return {k: v for k, v in os.environ.items() if k not in _APP_SECRETS}
 
 
 def _run(args: list[str], prompt: str) -> list[dict] | None:
@@ -30,7 +40,9 @@ def _run(args: list[str], prompt: str) -> list[dict] | None:
     try:
         # Run in an empty temp folder, so no project's CLAUDE.md or settings are picked up.
         with tempfile.TemporaryDirectory() as cwd:
-            r = subprocess.run(cmd, input=prompt, capture_output=True, text=True, timeout=TIMEOUT, cwd=cwd)
+            # A fixed argument list (no shell); the prompt goes in on stdin. Development only (refused in production).
+            r = subprocess.run(cmd, input=prompt, capture_output=True, text=True, timeout=TIMEOUT, cwd=cwd,  # noqa: S603  # nosec B603
+                               env=_child_env())
     except (OSError, subprocess.TimeoutExpired) as e:
         log.warning("claude -p failed: %s", e)
         return None
@@ -63,8 +75,8 @@ def chat(pid: int, system: str, history: list[dict], model: str = "haiku") -> tu
     """Answer the last question in `history` with the data tools. Returns (reply, pages it asked to open)."""
     mcp = {"mcpServers": {"linernotes": {
         "command": sys.executable, "args": [str(BACKEND / "mcp_server.py")],
-        "env": {"LINERNOTES_PROFILE_ID": str(pid), **({"DATABASE_URL": os.environ["DATABASE_URL"]}
-                                                       if os.getenv("DATABASE_URL") else {})}}}}
+        # The data tools need the database (and nothing else secret): pass it to them directly.
+        "env": {"LINERNOTES_PROFILE_ID": str(pid), "DATABASE_URL": settings.database_url}}}}
     earlier = history[:-1][-10:]
     prompt = ""
     if earlier:

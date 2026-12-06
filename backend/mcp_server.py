@@ -6,14 +6,9 @@ Every tool is the same read-only query the API chat uses (chat.HANDLERS). Nothin
 import json
 import os
 import sys
-from pathlib import Path
 
-from dotenv import load_dotenv
-
-load_dotenv(Path(__file__).resolve().parent.parent / ".env")
-
-import chat  # noqa: E402  (after .env, so DATABASE_URL is set)
-from db import SessionLocal  # noqa: E402
+import chat  # config (imported through chat -> db) reads .env, so DATABASE_URL is set
+from db import SessionLocal
 
 PID = int(os.environ["LINERNOTES_PROFILE_ID"])
 TOOLS = [{"name": t["name"], "description": t["description"], "inputSchema": t["input_schema"]} for t in chat.TOOLS]
@@ -40,8 +35,8 @@ def handle(msg):
         try:
             out = call(p.get("name"), dict(p.get("arguments") or {}))
             result = {"content": [{"type": "text", "text": json.dumps(out, default=str)}]}
-        except (KeyError, ValueError, TypeError) as e:
-            result = {"content": [{"type": "text", "text": f"Bad input: {e}"}], "isError": True}
+        except chat.TOOL_ERRORS as e:
+            result = {"content": [{"type": "text", "text": f"Bad input: {str(e)[:200]}"}], "isError": True}
     elif method == "ping":
         result = {}
     elif mid is None:

@@ -3,11 +3,16 @@
 Candidates always come from real similarity data (Last.fm similar artists, cached in
 artist_info). The LLM may only reorder and explain that list; anything it returns that
 isn't in the list is dropped. Without ANTHROPIC_API_KEY, plain similarity scores are used.
+
+What the model writes is untrusted text: it is cleaned (validation.clean_text), length-capped, checked against
+the facts it was given, and escaped by the page when shown.
 """
+import hashlib
 import json
 import re
+import threading
 import time
-from collections import Counter, defaultdict
+from collections import Counter, OrderedDict, defaultdict
 from datetime import timedelta
 
 from sqlalchemy import func, select
@@ -16,14 +21,14 @@ import enrich
 import llm
 import stats
 from db import ArtistInfo, Play
+from validation import clean_text
 
 
 def _seed_artists(s, pid, genre=None, limit=12):
     """Default seeds: what you play most lately; with a genre, your most-played artists tagged with it."""
     q = select(Play.artist, func.count()).where(Play.profile_id == pid)
     if genre:
-        tagged = select(ArtistInfo.artist).where(ArtistInfo.genres.like(f"%{genre.lower().strip()}%"))
-        q = q.where(Play.artist.in_(tagged))
+        q = q.where(Play.artist.in_(stats.genre_artists(genre)))
     else:
         end = stats.last_played(s, pid)
         q = q.where(Play.played_at >= end - timedelta(days=stats.RECENT_DAYS))
@@ -66,22 +71,64 @@ def candidates(s, pid, n=15, seeds=None, genre=None):
     return [{"artist": names[k], "score": sc, "because": because[k][:3]} for k, sc in score.most_common(n)]
 
 
-# Finished AI answers, keyed by profile + exactly what the model was shown. A Claude call costs money and a few
-# seconds, so revisiting the same picks should never pay that twice. One server process: memory is enough.
-_AI_CACHE: dict[str, tuple[float, object]] = {}
-AI_CACHE_TTL = 6 * 3600
+class AnswerCache:
+    """Finished Claude answers. A call costs money and a few seconds, so revisiting the same picks should never
+    pay twice. Least-recently-used entries are evicted past `max_entries`, and every entry expires after `ttl`
+    seconds. Keys are SHA-256 digests of exactly what the model was shown (so nothing is reused for different
+    data), and each entry remembers its profile so `forget` can drop a profile's answers when its data changes."""
+
+    def __init__(self, max_entries: int = 512, ttl: float = 6 * 3600):
+        self.max_entries, self.ttl = max_entries, ttl
+        self._entries: OrderedDict[str, tuple[float, int, object]] = OrderedDict()
+        self._lock = threading.Lock()
+
+    @staticmethod
+    def key(parts) -> str:
+        return hashlib.sha256(json.dumps(parts, sort_keys=True, default=str).encode()).hexdigest()
+
+    def get(self, key: str):
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None:
+                return None
+            if entry[0] <= time.monotonic():
+                del self._entries[key]
+                return None
+            self._entries.move_to_end(key)
+            return entry[2]
+
+    def put(self, key: str, pid: int, value) -> None:
+        with self._lock:
+            self._entries[key] = (time.monotonic() + self.ttl, pid, value)
+            self._entries.move_to_end(key)
+            while len(self._entries) > self.max_entries:
+                self._entries.popitem(last=False)
+
+    def forget(self, pid: int) -> None:
+        with self._lock:
+            for key in [k for k, (_, owner, _) in self._entries.items() if owner == pid]:
+                del self._entries[key]
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._entries)
 
 
-def _ai_cached(key_parts, make):
-    key = json.dumps(key_parts, sort_keys=True, default=str)
-    hit = _AI_CACHE.get(key)
-    if hit and hit[0] > time.time():
-        return hit[1]
+answers = AnswerCache()
+
+
+def _ai_cached(pid: int, key_parts, make):
+    key = AnswerCache.key([pid, *key_parts])
+    hit = answers.get(key)
+    if hit is not None:
+        return hit
     out = make()
     if out is not None:  # don't remember failures; the model may be back next time
-        if len(_AI_CACHE) > 500:
-            _AI_CACHE.clear()
-        _AI_CACHE[key] = (time.time() + AI_CACHE_TTL, out)
+        answers.put(key, pid, out)
     return out
 
 
@@ -112,7 +159,7 @@ def recommend(s, pid, use_ai=True, seeds=None, genre=None):
         "- One sentence, under 25 words.\n"
         'Reply as JSON: {"picks": [{"index": <number>, "artist": "<exact name>", "why": "<sentence>"}]}'
     )
-    out = _ai_cached(["recommend", pid, prompt], lambda: llm.ask_json(prompt))
+    out = _ai_cached(pid, ["recommend", prompt], lambda: llm.ask_json(prompt))
     picks = out.get("picks") if isinstance(out, dict) else None
     if not isinstance(picks, list):
         return {"items": cands, "ai": False}
@@ -124,10 +171,11 @@ def recommend(s, pid, use_ai=True, seeds=None, genre=None):
             continue
         i = p.get("index")
         # Reject anything invented, and any pick whose name doesn't match its number (the model mixed up lines).
-        if not (isinstance(i, int) and 0 <= i < len(cands) and i not in seen and _norm(str(p.get("artist", ""))) == _norm(cands[i]["artist"])):
+        if not (isinstance(i, int) and 0 <= i < len(cands) and i not in seen
+                and _norm(str(p.get("artist", ""))) == _norm(cands[i]["artist"])):
             continue
         seen.add(i)
-        why = str(p.get("why") or "")[:240]
+        why = clean_text(p.get("why"), 240)
         ranked.append({**cands[i], "why": why if _why_ok(why, cands[i], cands, known) else cands[i]["why"]})
     ranked += [c for i, c in enumerate(cands) if i not in seen]
     return {"items": ranked, "ai": bool(seen)}
@@ -165,6 +213,8 @@ def _why_ok(why: str, cand: dict, cands: list[dict], known: set[str]) -> bool:
 def summary(s, pid):
     f = stats.Filters()
     ov = stats.overview(s, pid, f)
+    if not ov["plays"]:
+        return {"ai": False, "text": "Upload your Spotify history and your liner notes will be written here."}
     era_list = stats.eras(s, pid, f)
     ghost_list = stats.ghosts(s, pid, f, limit=5)
     top = stats.top_artists(s, pid, f, limit=5)
@@ -174,11 +224,12 @@ def summary(s, pid):
         "eras": [e["headline"] for e in era_list],
         "ghosts": [g["artist"] for g in ghost_list],
     }
-    text = llm.ask_text(
-        "Write a short, warm, slightly funny 'liner notes' paragraph (90-130 words, second person) "
-        f"about this person's music history. Use only these facts, invent nothing:\n{facts}")
+    prompt = ("Write a short, warm, slightly funny 'liner notes' paragraph (90-130 words, second person) "
+              f"about this person's music history. Use only these facts, invent nothing:\n{facts}")
+    text = _ai_cached(pid, ["summary", prompt], lambda: llm.ask_text(prompt))
+    text = clean_text(text, 2000) if isinstance(text, str) else ""
     if text:
-        return {"text": text.strip(), "ai": True}
+        return {"text": text, "ai": True}
     arc = []
     for e in era_list:
         g = e["genre"] or e["artist"]
@@ -215,7 +266,7 @@ def mixtape(s, pid, length=15, months_gone=6, use_ai=True, fresh=3):
 
     listing = "\n".join(f"{i}. \"{t['track']}\" by {t['artist']} (peaked {t['era']}, {t['plays']} plays, "
                         f"last played {t['days_gone']} days ago)" for i, t in enumerate(tracks))
-    out = _ai_cached(["mixtape", pid, listing], lambda: llm.ask_json(
+    out = _ai_cached(pid, ["mixtape", listing], lambda: llm.ask_json(
         "You are making a mixtape of songs this listener loved but forgot. Use ONLY these tracks, by number:\n"
         f"{listing}\n\nOrder ALL of them so the tape flows well, and write a short, warm liner note (max 20 words) "
         "for each using only the facts given. Also give the tape a short title. Reply as JSON: "
@@ -228,13 +279,12 @@ def mixtape(s, pid, length=15, months_gone=6, use_ai=True, fresh=3):
         i = o.get("index") if isinstance(o, dict) else None
         if isinstance(i, int) and 0 <= i < len(tracks) and i not in seen:  # reject anything invented
             seen.add(i)
-            ranked.append({**tracks[i], "note": str(o.get("note") or tracks[i]["note"])[:200]})
+            ranked.append({**tracks[i], "note": clean_text(o.get("note"), 200) or tracks[i]["note"]})
     if not seen:
         return result
     ranked += [t for i, t in enumerate(tracks) if i not in seen]
-    title = out.get("title")
-    return {**result, "tracks": ranked, "ai": True,
-            "title": str(title)[:120] if isinstance(title, str) and title.strip() else result["title"]}
+    title = clean_text(out.get("title"), 120)
+    return {**result, "tracks": ranked, "ai": True, "title": title or result["title"]}
 
 
 def _fresh_picks(s, pid, tracks, n):

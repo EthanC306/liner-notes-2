@@ -1,8 +1,14 @@
 """Chat with your listening history.
 
 Claude Haiku 5.5 answers questions by calling the tools below, which run fixed, read-only queries on this
-profile's plays. The model never writes SQL and never sees another profile: every tool is scoped to `pid`.
-It can also ask the page to open one of the app's pages ("show me my ghosts").
+profile's plays. The model never writes SQL and never sees another profile: every tool is scoped to `pid`, which
+comes from the caller's session. It can also ask the page to open one of the app's pages ("show me my ghosts"),
+but only the fixed list in PAGES.
+
+Tool inputs come from the model, so they're treated as untrusted: every value is converted and range-checked,
+and a bad one becomes an error result the model can correct, never a server error. Text in the history (song
+and artist names from an upload) can't do more than steer the model's wording: the tools can't write, can't
+reach other profiles, and the page escapes the reply before showing it.
 """
 import json
 from datetime import date, datetime, timedelta
@@ -14,9 +20,13 @@ import llm
 import local_claude
 import stats
 from db import Play, Profile
+from validation import clean_text
 
 MAX_TURNS = 8  # tool rounds per question; plenty for "find the song, then count it"
 MAX_PLAY_LIST = 200
+MAX_GROUPS = 400  # periods per grouped answer
+HISTORY_MESSAGES = 20  # earlier turns sent with each question
+TOOL_ERRORS = (KeyError, ValueError, TypeError, OverflowError, AttributeError)  # bad model input, not server faults
 
 PAGES = {  # path -> label; the only places open_page can send you
     "/home": "Home", "/stats/top": "Top", "/stats/time": "Over time", "/stats/decades": "Decades & genres",
@@ -73,6 +83,12 @@ TOOLS = [
 
 
 # ---------- tools ----------
+def _text(value) -> str:
+    """A text argument from the model, cleaned like any other untrusted text. Control characters would otherwise
+    reach the database, and Postgres rejects NUL with an error that isn't a bad-input error."""
+    return clean_text(value if isinstance(value, str) else str(value), 300)
+
+
 def _day(v, end=False):
     if not v:
         return None
@@ -83,9 +99,9 @@ def _day(v, end=False):
 def _where(pid, a):
     conds = [Play.profile_id == pid]
     if a.get("track"):
-        conds.append(func.lower(Play.track) == str(a["track"]).lower())
+        conds.append(func.lower(Play.track) == _text(a["track"]).lower())
     if a.get("artist"):
-        conds.append(func.lower(Play.artist) == str(a["artist"]).lower())
+        conds.append(func.lower(Play.artist) == _text(a["artist"]).lower())
     if (start := _day(a.get("start"))):
         conds.append(Play.played_at >= start)
     if (end := _day(a.get("end"), end=True)):
@@ -94,7 +110,7 @@ def _where(pid, a):
 
 
 def _like(text):
-    t = str(text).lower().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    t = _text(text).lower().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
     return f"%{t}%"
 
 
@@ -121,19 +137,22 @@ def get_plays(s, pid, a):
     out = {"plays": n, "minutes": round((ms or 0) / 60000), "first_play": first and first.isoformat(" ", "minutes"),
            "last_play": last and last.isoformat(" ", "minutes")}
     if n and a.get("group_by"):
-        rows = s.execute(select(Play.played_at, Play.ms_played).where(*w)).all()
         key = {"day": lambda t: t.date().isoformat(),
                "week": lambda t: f"week of {(t.date() - timedelta(days=t.weekday())).isoformat()}",
                "month": lambda t: t.strftime("%Y-%m"), "year": lambda t: str(t.year),
                "hour": lambda t: f"{t.hour:02d}:00",
                "weekday": lambda t: t.strftime("%A")}[a["group_by"]]
         groups: dict[str, list[int]] = {}
-        for t, m in rows:
+        # Streamed in batches: memory holds the groups, not every play.
+        for t, m in s.execute(select(Play.played_at, Play.ms_played).where(*w).execution_options(yield_per=5000)):
             g = groups.setdefault(key(t), [0, 0])
             g[0] += 1
             g[1] += m
-        ordered = sorted(groups.items())[:400]
-        out["by_" + a["group_by"]] = [{"period": k, "plays": v[0], "minutes": round(v[1] / 60000)} for k, v in ordered]
+        ordered = sorted(groups.items())
+        out["by_" + a["group_by"]] = [{"period": k, "plays": v[0], "minutes": round(v[1] / 60000)}
+                                      for k, v in ordered[:MAX_GROUPS]]
+        if len(ordered) > MAX_GROUPS:
+            out["note"] = f"showing the first {MAX_GROUPS} of {len(ordered)} periods; narrow the dates for the rest"
     if n and a.get("list_plays"):
         rows = s.execute(select(Play.played_at, Play.track, Play.artist).where(*w)
                          .order_by(Play.played_at.desc()).limit(MAX_PLAY_LIST))
@@ -148,7 +167,7 @@ def get_top(s, pid, a):
     rows = s.execute(select(*col, func.count(), func.sum(Play.ms_played)).where(*_where(pid, a))
                      .group_by(*col).order_by(order.desc()).limit(max(1, min(int(a.get("limit") or 10), 50))))
     names = {"songs": ("track", "artist"), "artists": ("artist",), "albums": ("album", "artist")}[a["kind"]]
-    return [{**dict(zip(names, r[:-2])), "plays": r[-2], "minutes": round(r[-1] / 60000)} for r in rows]
+    return [{**dict(zip(names, r[:-2], strict=True)), "plays": r[-2], "minutes": round(r[-1] / 60000)} for r in rows]
 
 
 def get_repeat_phases(s, pid, a):
@@ -178,7 +197,7 @@ def _system(s, pid):
     return (
         "You are the chat inside Liner Notes, an app that shows a listener their Spotify history. You answer "
         "questions about their listening by calling tools that query their plays.\n\n"
-        f"Listener: {p.name}. Today is {date.today():%Y-%m-%d}. Their history: {n:,} plays, {span}"
+        f"Listener name: {json.dumps(p.name)}. Today is {date.today():%Y-%m-%d}. Their history: {n:,} plays, {span}"
         f"{' (extended export, so skips are exact)' if p.has_extended else ''}.\n\n"
         "How to answer:\n"
         "- Every number must come from a tool result. Never estimate or make one up.\n"
@@ -198,7 +217,7 @@ def run(s, pid, history: list[dict]) -> dict:
     if not llm.enabled():
         return {"reply": "Chat needs Claude. Set ANTHROPIC_API_KEY, or CLAUDE_LOCAL=1 to use your Claude Code login.",
                 "actions": []}
-    messages = [{"role": m["role"], "content": str(m["content"])[:4000]} for m in history[-20:]
+    messages = [{"role": m["role"], "content": str(m["content"])} for m in history[-HISTORY_MESSAGES:]
                 if m.get("role") in ("user", "assistant") and str(m.get("content", "")).strip()]
     while messages and messages[0]["role"] != "user":
         messages.pop(0)
@@ -239,8 +258,8 @@ def run(s, pid, history: list[dict]) -> dict:
                 else:
                     out = HANDLERS[c.name](s, pid, dict(c.input))
                 results.append({"type": "tool_result", "tool_use_id": c.id, "content": json.dumps(out, default=str)})
-            except (KeyError, ValueError, TypeError) as e:
+            except TOOL_ERRORS as e:
                 results.append({"type": "tool_result", "tool_use_id": c.id, "is_error": True,
-                                "content": f"Bad input: {e}"})
+                                "content": f"Bad input: {str(e)[:200]}"})
         messages.append({"role": "user", "content": results})
     return {"reply": "That took too many steps. Try asking a narrower question.", "actions": actions}

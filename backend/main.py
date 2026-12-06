@@ -1,211 +1,413 @@
-"""Liner Notes API. Run: uvicorn main:app --reload  (from backend/)."""
-from pathlib import Path
-from urllib.parse import urlsplit
+"""Liner Notes API.
 
-from dotenv import load_dotenv
+Run from backend/:  uvicorn main:app --reload        (development; see the README for production)
 
-# Read the repo's .env when run directly with uvicorn. Must come before the imports below: db.py reads DATABASE_URL
-# at import time. Real environment variables (e.g. from Docker Compose) win over the file.
-load_dotenv(Path(__file__).resolve().parent.parent / ".env")
+How a request flows, outermost first (see middleware.py):
+  RequestContext   request ID, security headers on every response, a generic 500 that leaks no internals
+  TrustedHost      answers only to the configured host names (Host-header attacks)
+  CanonicalHost    development only: keeps the browser on the Spotify redirect URI's host
+  CSRF             state-changing requests must come from this app's own pages
+  ApiRateLimit     a per-IP ceiling for every /api request
+  body limit       1 MiB for every request body (FastAPI); only the upload route allows more
+then the route, whose dependencies decide who may call it:
+  current_profile    any logged-in session, including the shared read-only demo
+  writable_profile   a session whose data may change (never the demo)
+A profile id always comes from the session, never from the request, so no listener can reach another's data.
+"""
+from __future__ import annotations
 
 import json
-import os
-import secrets
+import logging
+import mimetypes
+import threading
+from collections.abc import Iterator, Sequence
+from contextlib import asynccontextmanager
+from datetime import datetime
+from typing import Annotated, Literal
 
-from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, Header, HTTPException, Query, UploadFile
-from fastapi.responses import FileResponse, PlainTextResponse, RedirectResponse
+import starlette.formparsers
+from fastapi import Depends, FastAPI, HTTPException, Path, Query, Request, Response
+from fastapi.concurrency import run_in_threadpool
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from typing import Literal
-
-from pydantic import BaseModel, Field
-from sqlalchemy import case, delete, func, select
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+from sqlalchemy import case, delete, func, insert, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+from starlette.datastructures import UploadFile
+from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 import auth
 import chat
 import enrich
+import maintenance
+import middleware
+import ratelimit
 import recommend
+import security
+import sessions
 import spotify
 import stats
-from config import DEMO_FRIEND, DEMO_KEYS, DEMO_LISTENER
-from db import (Account, ArtistInfo, SpotifyLogin, LocalTag, Mixtape, Play, PlaylistTrack, Profile, SessionLocal, SpotifySnapshot, engine,
-                init_db)
+from config import DEMO_FRIEND, DEMO_LISTENER, FRONTEND, ROOT, settings
+from db import (Account, AuthSession, LocalTag, Mixtape, Play, PlaylistTrack, Profile, SessionLocal, SpotifyLogin,
+                SpotifySnapshot, delete_profile, engine, init_db, lock_profile, utcnow)
 from parser import ExportError, parse_export
+from sessions import Auth, current_profile, get_db, optional_auth, writable_profile
+from validation import clean_text, track_uri
 
-ROOT = Path(__file__).resolve().parent.parent
-FRONTEND = ROOT / "frontend"
-MAX_UPLOAD = 200 * 1024 * 1024
-# The app's pages (/home, /stats/top, /explore/mixtape, ...) are drawn by app.js, so each of those URLs gets index.html.
-APP_SECTIONS = {"home", "stats", "habits", "explore", "social"}
+middleware.install_logging()
+log = logging.getLogger("linernotes.api")
 
-app = FastAPI(title="Liner Notes")
+MIB = 1024 * 1024
+JSON_BODY_LIMIT = MIB  # every request body, unless a route says otherwise
+EXPORT_BODY_LIMIT = 4 * MIB  # POST /api/actions/export: a long dead-weight list
+UPLOAD_FIELD_LIMIT = 64 * 1024  # the upload form's text fields (only the name)
+INSERT_BATCH = 5000  # rows per executemany when storing an upload
+
+# Uploads are parsed in memory and never written to disk. Starlette spools any multipart file bigger than this to a
+# temporary file, so raise it to the upload limit; the body limit is what bounds the memory. And only a few uploads
+# are read at once per process (MAX_CONCURRENT_UPLOADS), so a burst can't hold many hundred-MB bodies together.
+starlette.formparsers.MultiPartParser.spool_max_size = settings.max_upload_bytes
+_upload_slots = threading.BoundedSemaphore(settings.max_concurrent_uploads)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    init_db()  # apply pending migrations: nothing is served until the schema is current
+    maintenance.start()
+    try:
+        yield
+    finally:
+        maintenance.stop()
+
+
+app = FastAPI(
+    title="Liner Notes", lifespan=lifespan, max_body_size=JSON_BODY_LIMIT,
+    # No interactive docs: their page loads scripts from a CDN, which the Content-Security-Policy forbids.
+    docs_url=None, redoc_url=None, openapi_url=None if settings.is_production else "/api/openapi.json",
+)
+# add_middleware puts each new layer outside the previous one, so this list reads innermost first.
+app.add_middleware(middleware.ApiRateLimitMiddleware)
+app.add_middleware(middleware.CSRFMiddleware)
+app.add_middleware(middleware.CanonicalHostMiddleware)
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=list(settings.allowed_hosts))
+app.add_middleware(middleware.RequestContextMiddleware)
 app.include_router(auth.router)
 app.include_router(spotify.router)
-init_db()
 
 
-@app.middleware("http")
-async def same_host_as_spotify(request, call_next):
-    """Spotify only allows 127.0.0.1 redirect URIs, and the browser keeps localhost and 127.0.0.1 logins apart.
-    So open pages on the redirect URI's host; otherwise you come back from Spotify looking logged out."""
-    want = urlsplit(os.getenv("SPOTIFY_REDIRECT_URI", "")).netloc
-    host = request.headers.get("host", "")
-    if (want and host and host != want and request.method == "GET" and not request.url.path.startswith("/api/")
-            and host.split(":")[0] == "localhost" and host.split(":")[1:] == want.split(":")[1:]):
-        return RedirectResponse(str(request.url.replace(netloc=want)), status_code=307)
-    return await call_next(request)
+@app.exception_handler(security.HashingBusy)
+async def hashing_busy(_request: Request, _exc: security.HashingBusy) -> JSONResponse:
+    """Too many password checks queued (a login flood, most likely): shed this one rather than tie up a thread."""
+    return JSONResponse({"detail": "Lots of people are logging in right now. Try again in a moment."},
+                        status_code=503, headers={"Retry-After": "2"})
 
 
-@app.middleware("http")
-async def revalidate_frontend(request, call_next):
-    """Make browsers re-check the HTML/CSS/JS each load (cheap 304 via ETag), so edits show up without a hard refresh."""
-    response = await call_next(request)
-    path = request.url.path
-    if path == "/" or path.startswith("/static/") or path.strip("/").split("/")[0] in APP_SECTIONS:
-        response.headers["Cache-Control"] = "no-cache"
-    return response
+@app.exception_handler(RequestValidationError)
+async def validation_failed(_request: Request, exc: RequestValidationError) -> JSONResponse:
+    """A 422 whose `detail` is one readable sentence. The rejected input is never echoed back: it can be large,
+    or a password."""
+    errors = []
+    for e in exc.errors()[:10]:
+        field = ".".join(str(p) for p in e.get("loc", ()) if p not in ("body", "query", "path", "header"))
+        errors.append({"field": field or "request", "message": str(e.get("msg", "is invalid"))})
+    first = errors[0] if errors else {"field": "request", "message": "is invalid"}
+    return JSONResponse({"detail": f"{first['field']}: {first['message']}", "errors": errors}, status_code=422)
 
 
-def db():
-    with SessionLocal() as s:
-        yield s
+def _iso(value: datetime | None) -> str | None:
+    return value.isoformat() if value else None
 
 
-def profile(x_profile_key: str = Header(...), s=Depends(db)) -> Profile:
-    p = s.scalar(select(Profile).where(Profile.secret == x_profile_key))
-    if not p:
-        raise HTTPException(401, "Unknown profile key")
-    return p
+def _chunks(rows: Sequence, size: int) -> Iterator[Sequence]:
+    for i in range(0, len(rows), size):
+        yield rows[i:i + size]
 
 
-def filters(start: int | None = None, end: int | None = None, genre: str | None = None):
-    return stats.Filters(start, end, genre)
+# ---------- health ----------
+@app.get("/healthz", include_in_schema=False)
+def healthz():
+    """Liveness: the process is up and answering."""
+    return {"status": "ok"}
 
 
-def _insert_plays(s, pid, plays):
-    """Insert, skipping duplicates, so re-uploading (or adding extended history later) merges cleanly."""
-    if not plays:
-        return
-    ins = pg_insert if engine.dialect.name == "postgresql" else sqlite_insert
-    for i in range(0, len(plays), 2000):
-        s.execute(ins(Play).values([{**p, "profile_id": pid} for p in plays[i:i + 2000]])
-                  .on_conflict_do_nothing(index_elements=["profile_id", "played_at", "track", "artist"]))
+@app.get("/readyz", include_in_schema=False)
+def readyz():
+    """Readiness: the database answers."""
+    try:
+        with engine.connect() as conn:
+            conn.execute(text("SELECT 1"))
+    except SQLAlchemyError:
+        log.exception("Readiness check failed: the database didn't answer")
+        return JSONResponse({"status": "unavailable"}, status_code=503)
+    return {"status": "ready"}
 
 
-@app.post("/api/upload")
-async def upload(background: BackgroundTasks, files: list[UploadFile] = File(...), name: str = Form("Listener"),
-                 x_profile_key: str | None = Header(None), s=Depends(db)):
-    # Read into memory only; raw uploads are never written to disk.
-    blobs = []
-    for f in files:
-        data = await f.read(MAX_UPLOAD + 1)
-        if len(data) > MAX_UPLOAD:
-            raise HTTPException(413, "File too large")
-        blobs.append((f.filename or "", data))
-    p = s.scalar(select(Profile).where(Profile.secret == x_profile_key)) if x_profile_key else None
-    if p and p.secret in DEMO_KEYS:
-        p = None  # never merge someone's history into the shared demo; give them their own profile
-    return _ingest(s, background, blobs, name, p)
+def _write_lock(s, profile: Profile) -> None:
+    """lock_profile() for a request that writes to its own profile, then a fresh read of the profile: the copy
+    loaded when the request started may be out of date by the time the lock is ours. (A reset that set
+    has_extended=False on a stale copy that already said False wrote nothing, so an upload that had just set it
+    to True kept it True with no plays left.) The profile can only be missing if it was erased while this
+    request ran, from another tab, say."""
+    if not lock_profile(s, profile.id):
+        raise HTTPException(409, "This profile was deleted while your request was running.")
+    s.refresh(profile)
 
 
-def _ingest(s, background, blobs, name, p=None, secret=None):
+# ---------- uploads ----------
+def _insert_ignoring_duplicates(model):
+    return (pg_insert if engine.dialect.name == "postgresql" else sqlite_insert)(model)
+
+
+def store_history(s, profile: Profile, plays: list[dict], playlist_tracks: list[dict], extended: bool) -> None:
+    """Merge parsed history into a profile; the caller commits. Plays are deduplicated on (time, track, artist),
+    so uploading an export twice, or adding extended history later, merges cleanly. Playlists are a snapshot of
+    the latest export, so they replace the old ones.
+
+    Uploads to one profile are stored one at a time (lock_profile): the same export sent from two tabs, or two
+    parts of one export sent at once, would otherwise deadlock on Postgres or double the playlists."""
+    _write_lock(s, profile)
+    profile.has_extended = bool(profile.has_extended or extended)
+    add_plays = _insert_ignoring_duplicates(Play).on_conflict_do_nothing(
+        index_elements=["profile_id", "played_at", "track", "artist"])
+    for chunk in _chunks(plays, INSERT_BATCH):
+        s.execute(add_plays, [{**p, "profile_id": profile.id} for p in chunk])
+    if playlist_tracks:
+        s.execute(delete(PlaylistTrack).where(PlaylistTrack.profile_id == profile.id))
+        for chunk in _chunks(playlist_tracks, INSERT_BATCH):
+            s.execute(insert(PlaylistTrack), [{**t, "profile_id": profile.id} for t in chunk])
+
+
+async def _read_upload(request: Request) -> tuple[list[tuple[str, bytes]], str]:
+    """The uploaded files (name, bytes) and the optional profile name, read from the multipart body."""
+    limit_mb = settings.max_upload_bytes // MIB
+    try:
+        async with request.form(max_files=settings.max_upload_files, max_fields=8,
+                                max_part_size=UPLOAD_FIELD_LIMIT) as form:
+            files = [f for f in form.getlist("files") if isinstance(f, UploadFile)]
+            if not files:
+                raise HTTPException(400, "Choose your Spotify export (the .zip, or the JSON files in it) to upload.")
+            blobs = [(clean_text(f.filename, 255), await f.read()) for f in files]
+            name = form.get("name")
+    except StarletteHTTPException as e:  # the body limit (413) and malformed or oversized forms (400)
+        if e.status_code == 413:
+            raise HTTPException(413, f"That upload is bigger than {limit_mb} MB. Upload the JSON files from your "
+                                     "export in smaller batches.") from None
+        raise
+    return blobs, clean_text(name if isinstance(name, str) else "", 80)
+
+
+def _ingest(request: Request, response: Response, s, current: Auth | None, blobs: list, name: str) -> dict:
+    s.commit()  # end the read transaction from the session lookup: parsing can take a while
     try:
         plays, playlist_tracks, extended = parse_export(blobs)
     except ExportError as e:
-        raise HTTPException(400, str(e))
+        raise HTTPException(400, str(e)) from None
+    blobs.clear()  # the raw files aren't needed past parsing; let them go now
     if not plays and not playlist_tracks:
         raise HTTPException(400, "No Spotify streaming history or playlists found in those files.")
-    if not p:
-        p = Profile(name=name.strip()[:80] or "Listener", secret=secret or secrets.token_urlsafe(24))
-        s.add(p)
+
+    # Uploads merge into the logged-in profile. Without one, or in the shared demo, they start a guest profile.
+    profile = current.profile if current is not None and not current.profile.is_demo else None
+    created = profile is None
+    if created:
+        profile = Profile(name=name or "Listener", share_code=auth.new_share_code())
+        s.add(profile)
         s.flush()
-    p.has_extended = p.has_extended or extended
-    _insert_plays(s, p.id, plays)
-    if playlist_tracks:  # playlists are a snapshot: replace
-        s.execute(delete(PlaylistTrack).where(PlaylistTrack.profile_id == p.id))
-        s.add_all(PlaylistTrack(profile_id=p.id, **t) for t in playlist_tracks)
-    s.commit()
-    background.add_task(enrich.enrich_profile, p.id)
-    return {"key": p.secret, "name": p.name, "plays_parsed": len(plays),
-            "playlist_tracks": len(playlist_tracks), "extended": p.has_extended}
+    store_history(s, profile, plays, playlist_tracks, extended)
+    if created:
+        sessions.replace_session(s, request, response, profile, sessions.KIND_GUEST)  # commits with the data
+    else:
+        s.commit()
+        recommend.answers.forget(profile.id)
+    enrich.schedule(profile.id)
+    return {"name": profile.name, "plays_parsed": len(plays), "playlist_tracks": len(playlist_tracks),
+            "extended": bool(profile.has_extended), "new_profile": created}
 
 
-# Every visitor shares one demo listener and one demo friend, loaded once, instead of a fresh copy per click.
+@app.post("/api/upload", max_body_size=settings.max_upload_bytes,
+          dependencies=[Depends(ratelimit.by_ip("upload"))])
+async def upload(request: Request, response: Response, current: Auth | None = Depends(optional_auth),
+                 s=Depends(get_db)):
+    """Add a Spotify export to the logged-in profile, or start a guest profile with it.
+
+    The body is read here rather than by FastAPI, so it's only read after the rate limit has passed and an
+    upload slot is free. Raw files are parsed in memory and never stored."""
+    if not _upload_slots.acquire(blocking=False):
+        raise HTTPException(503, "Lots of uploads are being read right now. Try again in a minute.",
+                            headers={"Retry-After": "30"})
+    try:
+        blobs, name = await _read_upload(request)
+        return await run_in_threadpool(_ingest, request, response, s, current, blobs, name)
+    finally:
+        _upload_slots.release()
 
 
-def _demo_profile(s, background, path, name, secret):
-    p = s.scalar(select(Profile).where(Profile.secret == secret))
-    if p:
-        return {"key": p.secret, "name": p.name, "extended": p.has_extended}
-    return _ingest(s, background, [(path.name, path.read_bytes())], name, secret=secret)
+# ---------- the shared demo ----------
+# Every visitor shares one demo listener and one demo friend, loaded once from the sample exports and read-only.
+DEMO_EXPORTS = {DEMO_LISTENER: ("sample_export.zip", "Demo Listener"), DEMO_FRIEND: ("friend_export.zip", "Demo Friend")}
+_demo_lock = threading.Lock()
 
 
-def _drop_old_demo_copies(s):
-    """Clean up the per-click demo copies older versions created (no account, demo name, random key)."""
-    old = s.scalars(select(Profile.id).where(Profile.name.in_(["Demo Listener", "Demo Friend"]),
-                                             Profile.secret.not_in(DEMO_KEYS),
-                                             Profile.id.not_in(select(Account.profile_id)))).all()
-    for pid in old:
-        _delete_profile(s, pid)
-    s.commit()
+def _demo_profile(s, role: str) -> Profile | None:
+    """The demo profile for `role`, loaded from its sample export the first time anyone asks."""
+    profile = s.scalar(select(Profile).where(Profile.demo_role == role))
+    if profile is not None:
+        return profile
+    filename, name = DEMO_EXPORTS[role]
+    path = ROOT / filename
+    if not path.is_file():
+        return None
+    with _demo_lock:  # one load per process; the unique index on demo_role settles races between processes
+        profile = s.scalar(select(Profile).where(Profile.demo_role == role))
+        if profile is not None:
+            return profile
+        plays, playlist_tracks, extended = parse_export([(path.name, path.read_bytes())])
+        profile = Profile(name=name, share_code=auth.new_share_code(), demo_role=role)
+        s.add(profile)
+        s.flush()
+        store_history(s, profile, plays, playlist_tracks, extended)
+        try:
+            s.commit()
+        except IntegrityError:
+            s.rollback()
+            return s.scalar(select(Profile).where(Profile.demo_role == role))
+    enrich.schedule(profile.id)
+    return profile
 
 
-@app.post("/api/demo")
-def demo(background: BackgroundTasks, s=Depends(db)):
-    """Return the shared sample listener (and a friend to compare against), loading them the first time."""
-    sample, friend = ROOT / "sample_export.zip", ROOT / "friend_export.zip"
-    if not sample.exists():
+@app.post("/api/demo", dependencies=[Depends(ratelimit.by_ip("demo"))])
+def demo(request: Request, response: Response, current: Auth | None = Depends(optional_auth), s=Depends(get_db)):
+    """Open the shared sample listener, with a friend's share code to try Compare with."""
+    if current is not None and not current.profile.is_demo:
+        # Switching would end this session, and a guest has no way back to their upload.
+        raise HTTPException(409, "You're logged in. Log out first to look around the demo.")
+    listener = _demo_profile(s, DEMO_LISTENER)
+    if listener is None:
         raise HTTPException(404, "No demo data. Run: python scripts/make_sample_export.py --seed-db")
-    if not s.scalar(select(Profile.id).where(Profile.secret == DEMO_LISTENER)):
-        _drop_old_demo_copies(s)
-    out = _demo_profile(s, background, sample, "Demo Listener", DEMO_LISTENER)
-    if friend.exists():
-        out["friend_key"] = _demo_profile(s, background, friend, "Demo Friend", DEMO_FRIEND)["key"]
-    return out
+    friend = _demo_profile(s, DEMO_FRIEND)
+    sessions.replace_session(s, request, response, listener, sessions.KIND_DEMO)
+    return {**auth.profile_summary(s, listener), "friend_code": friend.share_code if friend else None}
 
 
+# ---------- you ----------
 @app.get("/api/me")
-def me(p=Depends(profile), s=Depends(db)):
-    a = s.scalar(select(Account).where(Account.profile_id == p.id))
-    has_plays = s.scalar(select(Play.id).where(Play.profile_id == p.id).limit(1)) is not None
-    quick = s.get(SpotifySnapshot, p.id) is not None
-    spotify_login = s.scalar(select(SpotifyLogin.spotify_id).where(SpotifyLogin.profile_id == p.id)) is not None
-    return {"name": p.name, "extended": p.has_extended, "email": a.email if a else None, "spotify_login": spotify_login,
-            "has_plays": has_plays, "spotify": quick}
+def me(profile: Profile = Depends(current_profile), s=Depends(get_db)):
+    return auth.profile_summary(s, profile)
 
 
 @app.delete("/api/me")
-def delete_me(p=Depends(profile), s=Depends(db)):
-    if p.secret in DEMO_KEYS:
-        raise HTTPException(403, "The demo listener is shared, so it can't be deleted.")
-    _delete_profile(s, p.id)
+def delete_me(request: Request, response: Response, profile: Profile = Depends(writable_profile),
+              s=Depends(get_db)):
+    """Erase this profile and everything tied to it, then log out (GDPR Art. 17)."""
+    delete_profile(s, profile.id)
     s.commit()
+    recommend.answers.forget(profile.id)
+    sessions.clear_cookie(response, request)
     return {"deleted": True}
 
 
 @app.post("/api/me/reset")
-def reset_history(p=Depends(profile), s=Depends(db)):
+def reset_history(profile: Profile = Depends(writable_profile), s=Depends(get_db)):
     """Clear uploaded history (plays and playlists) so the export can be uploaded fresh. Keeps the account."""
-    if p.secret in DEMO_KEYS:
-        raise HTTPException(403, "The demo listener is shared, so it can't be reset.")
+    _write_lock(s, profile)  # an upload still being stored finishes first, then is cleared too
     for model in (Play, PlaylistTrack):
-        s.execute(delete(model).where(model.profile_id == p.id))
-    p.has_extended = False
+        s.execute(delete(model).where(model.profile_id == profile.id))
+    profile.has_extended = False
     s.commit()
+    recommend.answers.forget(profile.id)
     return {"reset": True}
 
 
-def _delete_profile(s, pid):
-    for model in (Account, SpotifyLogin, SpotifySnapshot, Play, PlaylistTrack, LocalTag, Mixtape):
-        s.execute(delete(model).where(model.profile_id == pid))
-    s.execute(delete(Profile).where(Profile.id == pid))
+@app.post("/api/me/share-code")
+def rotate_share_code(profile: Profile = Depends(writable_profile), s=Depends(get_db)):
+    """Replace the share code; the old one stops working (say, after it was posted somewhere public)."""
+    profile.share_code = auth.new_share_code()
+    s.commit()
+    return {"share_code": profile.share_code}
 
 
-def stat_route(path, fn):
-    @app.get(f"/api/stats/{path}", name=path)
-    def route(p=Depends(profile), f=Depends(filters), s=Depends(db)):
-        return fn(s, p.id, f)
+EXPORT_FLUSH_BYTES = 256 * 1024
+
+
+def _export_json(profile_id: int) -> Iterator[bytes]:
+    """Everything stored about one profile, as one JSON document, streamed in ~256 KB pieces so a long history
+    never sits in memory whole. Credentials (password hash, session and reset token digests) are left out."""
+    with SessionLocal() as s:
+        profile = s.get(Profile, profile_id)
+        if profile is None:
+            yield b"{}"
+            return
+        account = s.scalar(select(Account).where(Account.profile_id == profile_id))
+        snapshot = s.get(SpotifySnapshot, profile_id)
+        head = {
+            "format": "liner-notes-export/1",
+            "exported_at": utcnow().isoformat() + "Z",
+            "profile": {"name": profile.name, "created_at": _iso(profile.created_at),
+                        "share_code": profile.share_code, "extended_history": bool(profile.has_extended)},
+            "account": {"email": account.email, "created_at": _iso(account.created_at)} if account else None,
+            "spotify_linked": s.scalar(select(SpotifyLogin.spotify_id)
+                                       .where(SpotifyLogin.profile_id == profile_id)) is not None,
+            "spotify_snapshot": json.loads(snapshot.data) if snapshot else None,
+            "sessions": [{"kind": a.kind, "created_at": _iso(a.created_at), "last_seen_at": _iso(a.last_seen_at),
+                          "expires_at": _iso(a.expires_at)}
+                         for a in s.scalars(select(AuthSession).where(AuthSession.profile_id == profile_id))],
+            "local_tags": [{"artist": t.artist, "city": t.city}
+                           for t in s.scalars(select(LocalTag).where(LocalTag.profile_id == profile_id))],
+            "mixtapes": [{"title": m.title, "slug": m.slug, "created_at": _iso(m.created_at),
+                          "tracks": json.loads(m.tracks)}
+                         for m in s.scalars(select(Mixtape).where(Mixtape.profile_id == profile_id))],
+        }
+        buffer: list[str] = [json.dumps(head)[:-1]]  # the opening part, minus its closing brace
+        size = len(buffer[0])
+        tables = (
+            ("playlist_tracks", ("playlist", "track", "artist", "album", "uri"),
+             select(PlaylistTrack.playlist, PlaylistTrack.track, PlaylistTrack.artist, PlaylistTrack.album,
+                    PlaylistTrack.uri).where(PlaylistTrack.profile_id == profile_id).order_by(PlaylistTrack.id)),
+            ("plays", ("played_at", "track", "artist", "album", "uri", "ms_played", "skipped"),
+             select(Play.played_at, Play.track, Play.artist, Play.album, Play.uri, Play.ms_played, Play.skipped)
+             .where(Play.profile_id == profile_id).order_by(Play.played_at, Play.id)),
+        )
+        for key, fields, query in tables:
+            buffer.append(f',"{key}":[')
+            first = True
+            for row in s.execute(query.execution_options(yield_per=2000)):
+                item = json.dumps(dict(zip(fields, row, strict=True)), default=_iso)
+                buffer.append(item if first else "," + item)
+                first = False
+                size += len(item) + 1
+                if size >= EXPORT_FLUSH_BYTES:
+                    yield "".join(buffer).encode()
+                    buffer, size = [], 0
+            buffer.append("]")
+        buffer.append("}")
+        yield "".join(buffer).encode()
+
+
+@app.get("/api/me/export")
+def export_my_data(profile: Profile = Depends(current_profile)):
+    """Download everything stored about you, as JSON (GDPR Art. 15 access and Art. 20 portability)."""
+    ratelimit.check("export", f"profile:{profile.id}")
+    return StreamingResponse(_export_json(profile.id), media_type="application/json",
+                             headers={"Content-Disposition": 'attachment; filename="liner-notes-export.json"'})
+
+
+# ---------- stats ----------
+Year = Annotated[int | None, Query(ge=1900, le=2200)]
+Genre = Annotated[str | None, Query(max_length=100)]
+
+
+def filters(start: Year = None, end: Year = None, genre: Genre = None) -> stats.Filters:
+    return stats.Filters(start, end, genre)
+
+
+def stat_route(path: str, fn) -> None:
+    @app.get(f"/api/stats/{path}", name=f"stats_{path}")
+    def route(profile: Profile = Depends(current_profile), f: stats.Filters = Depends(filters), s=Depends(get_db)):
+        return fn(s, profile.id, f)
 
 
 stat_route("overview", stats.overview)
@@ -221,105 +423,162 @@ stat_route("repeats", stats.repeats)
 
 
 @app.get("/api/stats/top")
-def top(by: str = "plays", p=Depends(profile), f=Depends(filters), s=Depends(db)):
-    return {"tracks": stats.top_tracks(s, p.id, f, by), "artists": stats.top_artists(s, p.id, f, by)}
+def top(by: Literal["plays", "minutes"] = "plays", profile: Profile = Depends(current_profile),
+        f: stats.Filters = Depends(filters), s=Depends(get_db)):
+    return {"tracks": stats.top_tracks(s, profile.id, f, by), "artists": stats.top_artists(s, profile.id, f, by)}
 
 
 @app.get("/api/actions/dead-weight")
-def dead_weight(days: int = 365, p=Depends(profile), s=Depends(db)):
-    return stats.dead_weight(s, p.id, days)
+def dead_weight(days: Annotated[int, Query(ge=1, le=3650)] = 365, profile: Profile = Depends(current_profile),
+                s=Depends(get_db)):
+    return stats.dead_weight(s, profile.id, days)
 
 
 @app.get("/api/actions/ghost-playlist")
-def ghost_playlist(p=Depends(profile), s=Depends(db)):
-    return stats.ghost_playlist(s, p.id)
+def ghost_playlist(profile: Profile = Depends(current_profile), s=Depends(get_db)):
+    return stats.ghost_playlist(s, profile.id)
+
+
+class ExportTrack(BaseModel):
+    model_config = ConfigDict(extra="ignore")  # pages send whole track objects; only these fields matter
+    track: Annotated[str | None, Field(max_length=1000)] = ""
+    artist: Annotated[str | None, Field(max_length=1000)] = ""
+    uri: Annotated[str | None, Field(max_length=200)] = None
 
 
 class TrackList(BaseModel):
-    tracks: list[dict]
+    tracks: Annotated[list[ExportTrack], Field(max_length=10_000)]
 
 
-@app.post("/api/actions/export", response_class=PlainTextResponse)
-def export_tracks(body: TrackList):
-    """spotify:track: URIs paste straight into a Spotify desktop playlist; text lines for the rest."""
-    uris = [t["uri"] for t in body.tracks if t.get("uri")]
-    rest = [f"{t.get('artist', '')} - {t.get('track', '')}" for t in body.tracks if not t.get("uri")]
-    return "\n".join(uris + (["", "# No URI in your export for these (search manually):"] + rest if rest else []))
+@app.post("/api/actions/export", response_class=PlainTextResponse, max_body_size=EXPORT_BODY_LIMIT,
+          dependencies=[Depends(ratelimit.by_ip("public"))])
+def export_tracks(body: TrackList) -> str:
+    """Spotify track URIs paste straight into a Spotify desktop playlist; "artist - track" lines for the rest.
+    Public (the shared-mixtape page uses it) and stateless. Only well-formed URIs pass through, and every line is
+    cleaned, so nothing extra can be smuggled into the pasted list."""
+    uris, rest = [], []
+    for t in body.tracks:
+        if uri := track_uri(t.uri):
+            uris.append(uri)
+        else:
+            rest.append(f"{clean_text(t.artist, 300)} - {clean_text(t.track, 300)}")
+    return "\n".join(uris + (["", "# No URI in your export for these (search manually):", *rest] if rest else []))
 
 
 @app.get("/api/artists")
-def artist_search(q: str = "", genre: str | None = None, limit: int = 8, p=Depends(profile), s=Depends(db)):
+def artist_search(q: Annotated[str, Query(max_length=100)] = "", genre: Genre = None,
+                  limit: Annotated[int, Query(ge=1, le=20)] = 8, profile: Profile = Depends(current_profile),
+                  s=Depends(get_db)):
     """Your artists matching `q`: names starting with it first, then names containing it, most played first."""
     q = q.strip().lower()
     if not q:
         return []
-    like = q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    like = stats.like_escape(q)
     starts = case((func.lower(Play.artist).like(f"{like}%", escape="\\"), 0), else_=1)
-    stmt = (select(Play.artist, func.count()).where(Play.profile_id == p.id,
-                                                     func.lower(Play.artist).like(f"%{like}%", escape="\\"))
-            .group_by(Play.artist).order_by(starts, func.count().desc()).limit(max(1, min(limit, 20))))
-    if genre:
-        stmt = stmt.where(Play.artist.in_(select(ArtistInfo.artist).where(ArtistInfo.genres.like(f"%{genre.lower().strip()}%"))))
+    stmt = (select(Play.artist, func.count())
+            .where(Play.profile_id == profile.id, func.lower(Play.artist).like(f"%{like}%", escape="\\"))
+            .group_by(Play.artist).order_by(starts, func.count().desc()).limit(limit))
+    if genre and genre.strip():
+        stmt = stmt.where(Play.artist.in_(stats.genre_artists(genre)))
     return [{"artist": a, "plays": n} for a, n in s.execute(stmt)]
 
 
+# ---------- AI ----------
 class ChatMsg(BaseModel):
     role: Literal["user", "assistant"]
-    content: str = Field(min_length=1, max_length=8000)
+    content: Annotated[str, Field(min_length=1, max_length=16_000)]  # earlier answers come back as history
+
+    @model_validator(mode="after")
+    def _question_length(self):
+        if self.role == "user" and len(self.content) > 4000:
+            raise ValueError("a question can be at most 4,000 characters")
+        return self
 
 
 class ChatIn(BaseModel):
-    messages: list[ChatMsg] = Field(min_length=1, max_length=40)
+    messages: Annotated[list[ChatMsg], Field(min_length=1, max_length=40)]
 
 
 @app.post("/api/chat")
-def chat_route(body: ChatIn, p=Depends(profile), s=Depends(db)):
+def chat_route(body: ChatIn, request: Request, profile: Profile = Depends(current_profile), s=Depends(get_db)):
     """Ask Claude about your listening; it answers from your plays and may open a page."""
-    msgs = [m.model_dump() for m in body.messages]
-    if msgs[-1]["role"] != "user":
+    if body.messages[-1].role != "user":
         raise HTTPException(422, "The last message must be a question.")
-    return chat.run(s, p.id, msgs)
+    ratelimit.check("chat", f"profile:{profile.id}")
+    ratelimit.check("chat", f"ip:{ratelimit.client_key(request)}")
+    return chat.run(s, profile.id, [m.model_dump() for m in body.messages])
 
 
 @app.get("/api/recommendations")
-def recommendations(ai: bool = True, seed: list[str] = Query(default=[]), genre: str | None = None,
-                    p=Depends(profile), s=Depends(db)):
-    """`seed`: artists to find more like (repeatable). `genre`: base picks on your artists in that genre."""
-    return recommend.recommend(s, p.id, ai, seeds=[x for x in seed if x.strip()][:12], genre=genre or None)
+def recommendations(ai: bool = True, seed: list[str] = Query(default=[]), genre: Genre = None,
+                    profile: Profile = Depends(current_profile), s=Depends(get_db)):
+    """`seed`: artists to find more like (repeatable, up to 12). `genre`: base picks on your artists in it."""
+    if ai:
+        ratelimit.check("ai", f"profile:{profile.id}")
+    seeds = [x for x in (clean_text(v, 300) for v in seed[:12]) if x]
+    return recommend.recommend(s, profile.id, ai, seeds=seeds, genre=clean_text(genre, 100) or None)
 
 
 @app.get("/api/summary")
-def summary(p=Depends(profile), s=Depends(db)):
-    return recommend.summary(s, p.id)
+def summary(profile: Profile = Depends(current_profile), s=Depends(get_db)):
+    ratelimit.check("ai", f"profile:{profile.id}")
+    return recommend.summary(s, profile.id)
+
+
+# ---------- social ----------
+SHARE_CODE_PATTERN = r"^[A-Za-z0-9_-]{16,64}$"
 
 
 @app.get("/api/compare")
-def compare(friend_key: str, p=Depends(profile), s=Depends(db)):
-    friend = s.scalar(select(Profile).where(Profile.secret == friend_key))
-    if not friend:
-        raise HTTPException(404, "No profile with that key")
-    return {"a": p.name, "b": friend.name, **stats.compare(s, p.id, friend.id)}
+def compare(code: Annotated[str, Query(pattern=SHARE_CODE_PATTERN)], profile: Profile = Depends(current_profile),
+            s=Depends(get_db)):
+    """Taste compatibility with the listener whose share code this is."""
+    ratelimit.check("compare", f"profile:{profile.id}")
+    friend = s.scalar(select(Profile).where(Profile.share_code == code))
+    if friend is None:
+        raise HTTPException(404, "No listener has that share code. Check it, or ask your friend for their current one.")
+    return {"a": profile.name, "b": friend.name, **stats.compare(s, profile.id, friend.id)}
 
 
 @app.get("/api/mixtape")
-def mixtape(length: int = 15, months_gone: int = 6, ai: bool = True, p=Depends(profile), s=Depends(db)):
-    return recommend.mixtape(s, p.id, max(5, min(length, 40)), max(1, min(months_gone, 36)), ai)
-
-
-class MixtapeIn(BaseModel):
-    title: str
-    tracks: list[dict]
+def mixtape(length: Annotated[int, Query(ge=5, le=40)] = 15, months_gone: Annotated[int, Query(ge=1, le=36)] = 6,
+            ai: bool = True, profile: Profile = Depends(current_profile), s=Depends(get_db)):
+    if ai:
+        ratelimit.check("ai", f"profile:{profile.id}")
+    return recommend.mixtape(s, profile.id, length, months_gone, ai)
 
 
 MIXTAPE_FIELDS = ("track", "artist", "uri", "era", "note")
+MAX_MIXTAPES = 200  # saved per profile
+SLUG_PATTERN = r"^[A-Za-z0-9_-]{8,64}$"
+
+
+class MixtapeTrackIn(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    track: Annotated[str | None, Field(max_length=1000)] = ""
+    artist: Annotated[str | None, Field(max_length=1000)] = ""
+    uri: Annotated[str | None, Field(max_length=200)] = None
+    era: Annotated[str | None, Field(max_length=200)] = None
+    note: Annotated[str | None, Field(max_length=2000)] = None
+
+
+class MixtapeIn(BaseModel):
+    title: Annotated[str, Field(max_length=500)] = ""
+    tracks: Annotated[list[MixtapeTrackIn], Field(max_length=40)]
 
 
 @app.post("/api/mixtape")
-def mixtape_save(body: MixtapeIn, p=Depends(profile), s=Depends(db)):
-    if not body.tracks:
+def mixtape_save(body: MixtapeIn, profile: Profile = Depends(writable_profile), s=Depends(get_db)):
+    tracks = [{"track": clean_text(t.track, 300), "artist": clean_text(t.artist, 300), "uri": track_uri(t.uri) or "",
+               "era": clean_text(t.era, 60), "note": clean_text(t.note, 300)} for t in body.tracks]
+    tracks = [t for t in tracks if t["track"]]
+    if not tracks:
         raise HTTPException(400, "Empty mixtape")
-    tracks = [{k: str(t.get(k) or "")[:300] for k in MIXTAPE_FIELDS} for t in body.tracks[:40]]
-    m = Mixtape(profile_id=p.id, slug=secrets.token_urlsafe(9), title=body.title.strip()[:120] or "Rediscovery",
+    _write_lock(s, profile)  # so the count below can't be overtaken by a save in another tab
+    saved = s.scalar(select(func.count()).select_from(Mixtape).where(Mixtape.profile_id == profile.id))
+    if saved >= MAX_MIXTAPES:
+        raise HTTPException(409, f"You've saved {MAX_MIXTAPES} mixtapes, the most there can be. Delete one first.")
+    m = Mixtape(profile_id=profile.id, slug=security.new_token(16), title=clean_text(body.title, 120) or "Rediscovery",
                 tracks=json.dumps(tracks))
     s.add(m)
     s.commit()
@@ -327,65 +586,83 @@ def mixtape_save(body: MixtapeIn, p=Depends(profile), s=Depends(db)):
 
 
 @app.get("/api/mixtapes")
-def mixtape_list(p=Depends(profile), s=Depends(db)):
-    rows = s.scalars(select(Mixtape).where(Mixtape.profile_id == p.id).order_by(Mixtape.created_at.desc()))
+def mixtape_list(profile: Profile = Depends(current_profile), s=Depends(get_db)):
+    rows = s.scalars(select(Mixtape).where(Mixtape.profile_id == profile.id)
+                     .order_by(Mixtape.created_at.desc(), Mixtape.id.desc()))
     return [{"slug": m.slug, "title": m.title, "count": len(json.loads(m.tracks)),
-             "created": m.created_at.date().isoformat()} for m in rows]
+             "created": m.created_at.date().isoformat() if m.created_at else None} for m in rows]
 
 
-@app.get("/api/mixtape/{slug}")
-def mixtape_shared(slug: str, s=Depends(db)):
-    """Public: anyone with the link sees the tracklist, but nothing else about the owner's history."""
+@app.get("/api/mixtape/{slug}", dependencies=[Depends(ratelimit.by_ip("public"))])
+def mixtape_shared(slug: Annotated[str, Path(pattern=SLUG_PATTERN)], s=Depends(get_db)):
+    """Public: anyone with the link sees the tracklist and the owner's display name, nothing else."""
     m = s.scalar(select(Mixtape).where(Mixtape.slug == slug))
     if not m:
         raise HTTPException(404, "No mixtape at that link")
     owner = s.get(Profile, m.profile_id)
-    return {"title": m.title, "by": owner.name if owner else "", "tracks": json.loads(m.tracks),
-            "created": m.created_at.date().isoformat()}
+    tracks = [{k: str(t.get(k) or "") for k in MIXTAPE_FIELDS} for t in json.loads(m.tracks) if isinstance(t, dict)]
+    return {"title": m.title, "by": owner.name if owner else "", "tracks": tracks,
+            "created": m.created_at.date().isoformat() if m.created_at else None}
 
 
 @app.delete("/api/mixtape/{slug}")
-def mixtape_delete(slug: str, p=Depends(profile), s=Depends(db)):
-    s.execute(delete(Mixtape).where(Mixtape.slug == slug, Mixtape.profile_id == p.id))
+def mixtape_delete(slug: Annotated[str, Path(pattern=SLUG_PATTERN)], profile: Profile = Depends(writable_profile),
+                   s=Depends(get_db)):
+    gone = s.execute(delete(Mixtape).where(Mixtape.slug == slug, Mixtape.profile_id == profile.id)).rowcount
     s.commit()
-    return {"deleted": True}
+    return {"deleted": bool(gone)}
 
 
 class LocalIn(BaseModel):
-    artist: str
-    city: str
+    artist: Annotated[str, Field(min_length=1, max_length=1000)]
+    city: Annotated[str, Field(min_length=1, max_length=500)]
+
+
+MAX_LOCAL_TAGS = 500  # per profile
 
 
 @app.get("/api/local")
-def local_list(p=Depends(profile), s=Depends(db)):
-    return stats.local_scene(s, p.id)
+def local_list(profile: Profile = Depends(current_profile), s=Depends(get_db)):
+    return stats.local_scene(s, profile.id)
 
 
 @app.post("/api/local")
-def local_add(body: LocalIn, p=Depends(profile), s=Depends(db)):
-    s.add(LocalTag(profile_id=p.id, artist=body.artist.strip()[:300], city=body.city.strip()[:120]))
+def local_add(body: LocalIn, profile: Profile = Depends(writable_profile), s=Depends(get_db)):
+    artist, city = clean_text(body.artist, 300), clean_text(body.city, 120)
+    if not artist or not city:
+        raise HTTPException(400, "Enter an artist and a city.")
+    _write_lock(s, profile)  # so the count below can't be overtaken by another tag being added
+    if s.scalar(select(func.count()).select_from(LocalTag).where(LocalTag.profile_id == profile.id)) >= MAX_LOCAL_TAGS:
+        raise HTTPException(409, f"You've tagged {MAX_LOCAL_TAGS} local artists, the most there can be.")
+    s.add(LocalTag(profile_id=profile.id, artist=artist, city=city))
     s.commit()
-    return stats.local_scene(s, p.id)
+    return stats.local_scene(s, profile.id)
 
 
 @app.delete("/api/local/{tag_id}")
-def local_delete(tag_id: int, p=Depends(profile), s=Depends(db)):
-    s.execute(delete(LocalTag).where(LocalTag.id == tag_id, LocalTag.profile_id == p.id))
+def local_delete(tag_id: Annotated[int, Path(ge=1, le=2**31 - 1)], profile: Profile = Depends(writable_profile),
+                 s=Depends(get_db)):
+    s.execute(delete(LocalTag).where(LocalTag.id == tag_id, LocalTag.profile_id == profile.id))
     s.commit()
-    return stats.local_scene(s, p.id)
+    return stats.local_scene(s, profile.id)
 
 
+# ---------- pages ----------
+# Python's own MIME table has no web-font types, and slim containers have no /etc/mime.types to add them, so
+# without this the vendored fonts would be served as text/plain.
+mimetypes.add_type("font/woff2", ".woff2")
 app.mount("/static", StaticFiles(directory=FRONTEND), name="static")
 
 
-@app.get("/")
+@app.get("/", include_in_schema=False)
 def index():
     return FileResponse(FRONTEND / "index.html")
 
 
-@app.get("/{section}")
-@app.get("/{section}/{page}")
+@app.get("/{section}", include_in_schema=False)
+@app.get("/{section}/{page}", include_in_schema=False)
 def app_page(section: str, page: str = ""):
-    if section not in APP_SECTIONS:
+    """The app's pages (/home, /stats/top, ...) are drawn by app.js, so each of those URLs gets index.html."""
+    if section not in middleware.APP_SECTIONS:
         raise HTTPException(404, "Not found")
     return FileResponse(FRONTEND / "index.html")

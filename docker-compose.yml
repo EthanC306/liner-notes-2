@@ -25,7 +25,7 @@ services:
 
   db:
     profiles: [postgres]
-    image: postgres:16
+    image: postgres:16@sha256:ce81150802644ddfac1db4da9e63be6f2a3818aa6ee98a7a28838aeea65dc37a  # same as CI
     environment:
       POSTGRES_USER: liner
       # Required: with it unset, the postgres image refuses to start (rather than run without a password).

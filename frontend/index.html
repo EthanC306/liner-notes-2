@@ -4,10 +4,9 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Liner Notes</title>
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link href="https://fonts.googleapis.com/css2?family=Fraunces:ital,opsz,wght@0,9..144,400;0,9..144,700;0,9..144,900;1,9..144,400&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
+  <meta name="referrer" content="no-referrer">
+  <link rel="preload" href="/static/vendor/fonts/fraunces-latin-opsz-normal.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="/static/styles.css">
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
 </head>
 <body>
   <!-- Landing / upload -->
@@ -24,10 +23,24 @@
     <div class="landing-inner">
       <p class="lede">The story of your listening: your eras, the artists you ghosted, the songs you skip but never delete.</p>
 
-      <!-- Logged out: demo + what the app is -->
+      <!-- Logged out: the two ways in + what the app is -->
       <div id="home-public">
-      <button class="btn primary demo-hero" id="demo-btn" type="button">Try our demo</button>
-      <p class="status" id="landing-status" role="status"></p>
+      <div class="start-paths">
+        <section class="card start-path">
+          <p class="tag">Quick look with Spotify</p>
+          <h2>Connect Spotify</h2>
+          <p class="muted">Log in with Spotify and see your top songs, artists, genres and decades in about a minute. No separate sign-up.</p>
+          <button class="btn primary" id="start-spotify" type="button">Connect Spotify</button>
+        </section>
+        <section class="card start-path">
+          <p class="tag">Full deep dive with your export</p>
+          <h2>Upload your export</h2>
+          <p class="muted">Your whole streaming history: ghosts, skips, your listening clock and more.
+            No account needed. Make one afterwards to save it.</p>
+          <input type="file" id="guest-files" multiple accept=".zip,.json" hidden>
+          <button class="btn primary" id="start-upload" type="button">Upload your export</button>
+        </section>
+      </div>
 
 
       <section class="howto about">
@@ -51,10 +64,28 @@
       <div id="home-import" hidden>
         <p class="kicker" id="import-who">Side A · Track 1</p>
         <section class="card quick-setup">
-          <p class="kicker">Quick setup · about a minute</p>
-          <h2>Connect Spotify for a first look</h2>
-          <p class="muted">See your top songs, artists, genres and decades straight from Spotify. History-based stats
-            (ghosts, skips, your listening clock and more) stay locked until you upload your streaming history below.</p>
+          <div id="sp-first-look">
+            <p class="kicker">Quick setup · about a minute</p>
+            <h2>Connect Spotify for a first look</h2>
+            <p class="muted">See your top songs, artists, genres and decades straight from Spotify. History-based stats
+              (ghosts, skips, your listening clock and more) stay locked until you upload your streaming history below.</p>
+          </div>
+          <!-- Shown instead once extended history is uploaded but Spotify isn't connected -->
+          <div id="sp-unlock" hidden>
+            <p class="kicker">Your history is in</p>
+            <h2>Connect Spotify to unlock</h2>
+            <ul class="unlock-list">
+              <li>Save your ghosts and mixtapes as real Spotify playlists</li>
+              <li>Play songs right inside Liner Notes</li>
+              <li>Keep your stats current with your recent plays</li>
+            </ul>
+          </div>
+          <!-- Shown once Spotify is connected -->
+          <div id="sp-done" hidden>
+            <p class="kicker">Spotify</p>
+            <h2><span class="check" aria-hidden="true">✓</span> Spotify connected</h2>
+            <p class="muted">Your top songs, artists and playlists are in.</p>
+          </div>
           <button class="btn primary spotify-btn" id="spotify-connect" type="button">Connect Spotify</button>
           <p class="status" id="spotify-status" role="status"></p>
         </section>
@@ -62,8 +93,13 @@
         <form id="upload-form" class="card upload">
           <label class="drop" id="drop">
             <input type="file" name="files" id="files" multiple accept=".zip,.json" hidden>
-            <strong>Drop your Spotify export here</strong>
-            <span>the .zip, or the JSON files inside it</span>
+            <strong class="drop-title">Drop your Spotify export here</strong>
+            <span class="drop-sub">the .zip, or the JSON files inside it</span>
+            <span class="drop-locked" role="group" aria-label="History already uploaded">
+              <b>Already uploaded.</b> Would you like to reset?
+              <span class="drop-actions"><button class="btn small" id="drop-reset" type="button">Reset</button>
+                <button class="btn small" id="drop-cancel" type="button">Cancel</button></span>
+            </span>
           </label>
           <button class="btn primary" type="submit">Read my notes</button>
           <p class="status" id="upload-status" role="status"></p>
@@ -81,9 +117,9 @@
           </span>
         </h2>
         <ol>
-          <li>Go to <a href="https://www.spotify.com/account/privacy/" target="_blank" rel="noopener">spotify.com → Account → Privacy settings</a>.</li>
+          <li>Go to <a href="https://www.spotify.com/account/privacy/" target="_blank" rel="noopener noreferrer">spotify.com → Account → Privacy settings</a>.</li>
           <li>Tick <b>Account data</b> (arrives in a few days) and, for skips and your full history, <b>Extended streaming history</b> (can take up to 30 days).</li>
-          <li>Upload whichever arrives first. When the other one lands, upload it with your profile key and it merges.</li>
+          <li>Upload whichever arrives first. When the other one lands, upload it while logged in and it merges.</li>
         </ol>
       </section>
     </div>
@@ -94,6 +130,7 @@
     <aside class="sidebar">
       <a class="side-logo" href="/home" data-link>Liner Notes</a>
       <nav class="side-nav" id="side-nav" aria-label="Sections"></nav>
+      <button class="side-chat" id="chat-open-side" type="button">Ask your data</button>
       <a class="side-exit" href="/" data-link>&larr; Main page</a>
     </aside>
 
@@ -118,6 +155,30 @@
 
       <main id="view" class="view"></main>
     </div>
+
+    <!-- Chat with your data: Claude answers from your plays -->
+    <button class="chat-fab" id="chat-fab" type="button" aria-controls="chat" aria-expanded="false">Ask your data</button>
+    <section class="chat" id="chat" aria-label="Chat with your listening history" hidden>
+      <header class="chat-head">
+        <div><p class="kicker">Ask your data</p><h2>What do you want to know?</h2></div>
+        <button class="chat-x" id="chat-close" type="button" aria-label="Close chat">&times;</button>
+      </header>
+      <div class="chat-log" id="chat-log" role="log" aria-live="polite">
+        <div class="chat-hello">
+          <p class="muted">Ask anything about your listening. Try:</p>
+          <div class="chat-try">
+            <button type="button" class="btn small">How many times did I play my top song this year?</button>
+            <button type="button" class="btn small">What was I stuck on repeat in summer 2022?</button>
+            <button type="button" class="btn small">Which day of the week do I listen most?</button>
+            <button type="button" class="btn small">Show me my ghosts</button>
+          </div>
+        </div>
+      </div>
+      <form class="chat-form" id="chat-form">
+        <textarea id="chat-input" rows="1" placeholder="Ask about a song, artist, date…" aria-label="Your question" maxlength="4000" required></textarea>
+        <button class="btn primary" id="chat-send" type="submit">Ask</button>
+      </form>
+    </section>
   </div>
 
   <!-- Shared mixtape (public link) -->
@@ -129,18 +190,23 @@
     <h2 id="auth-title">Sign up</h2>
     <form id="auth-form" novalidate>
       <label class="field" data-for="signup">Name (optional)<input name="name" autocomplete="nickname" maxlength="80"></label>
-      <label class="field" data-for="signup login forgot">Email<input name="email" type="email" autocomplete="email" required></label>
+      <label class="field" data-for="signup login forgot">Email<input name="email" type="email" autocomplete="email" maxlength="254" required></label>
       <label class="field" data-for="signup login reset"><span id="pw-label">Password</span>
-        <span class="pw-wrap"><input name="password" type="password" autocomplete="current-password" minlength="8" required>
+        <span class="pw-wrap"><input name="password" type="password" autocomplete="current-password" maxlength="256" required>
           <button class="pw-eye" type="button" aria-label="Show password" aria-pressed="false"></button></span></label>
       <label class="field" data-for="signup reset">Confirm password
-        <span class="pw-wrap"><input name="confirm" type="password" autocomplete="new-password" required>
+        <span class="pw-wrap"><input name="confirm" type="password" autocomplete="new-password" maxlength="256" required>
           <button class="pw-eye" type="button" aria-label="Show password" aria-pressed="false"></button></span></label>
-      <p class="muted auth-hint" data-for="signup reset">At least 8 characters.</p>
+      <p class="muted auth-hint" data-for="signup reset">At least 15 characters. A few unrelated words make a strong
+        password that's easy to remember. Common or easily guessed passwords are refused.</p>
       <p class="muted auth-hint" data-for="forgot">Enter your account email and we'll make you a link to choose a new password.</p>
       <p class="auth-error" id="auth-error" role="alert"></p>
       <button class="btn primary" id="auth-submit" type="submit">Sign up</button>
     </form>
+    <div class="auth-alt" data-for="login">
+      <p class="or-divider"><span>or</span></p>
+      <button class="btn spotify-btn" id="auth-spotify" type="button">Log in with Spotify</button>
+    </div>
     <p class="auth-links">
       <a href="#" data-mode="forgot" data-for="login">Forgot password?</a>
       <span data-for="login">No account? <a href="#" data-mode="signup">Sign up</a></span>
@@ -149,7 +215,18 @@
     </p>
   </dialog>
 
+  <!-- Guest logging out: offer to save their stats first -->
+  <dialog id="guest-out" class="auth-dialog" aria-labelledby="guest-out-title">
+    <h2 id="guest-out-title">Save your data!</h2>
+    <p>You're using Liner Notes as a guest. If you log out now, these stats are gone for good.</p>
+    <p class="muted">Create a free account to keep them and come back anytime.</p>
+    <button class="btn primary" id="guest-out-signup" type="button" style="width:100%">Create an account</button>
+    <button class="btn lose-export" id="guest-out-x" type="button">Lose export</button>
+  </dialog>
+
   <div id="toast" class="toast" role="status" hidden></div>
+  <script src="/static/vendor/chart.umd.min.js"></script>
+  <script src="/static/lib.js"></script>
   <script src="/static/app.js"></script>
 </body>
 </html>

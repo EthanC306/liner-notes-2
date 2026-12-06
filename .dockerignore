@@ -1,9 +1,17 @@
+# Only what the image needs. Never secrets, databases or backups.
 .git
 .github
 .venv
 **/__pycache__
 .pytest_cache
+.hypothesis
+.ruff_cache
+.coverage
 *.db
+*.db-*
+*.bak
 *_export.zip
 .env
+.env.*
 tests
+PLAN.md

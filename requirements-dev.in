@@ -1,0 +1,13 @@
+# Tests and checks, on top of the app's own locked requirements. Lock with:
+#   uv pip compile --universal --generate-hashes --python-version 3.12 requirements-dev.in -o requirements-dev.txt
+-c requirements.txt
+-r requirements.in
+pytest>=9
+pytest-timeout>=2.4
+hypothesis>=6.170
+playwright>=1.65  # browser tests (pytest -m e2e); then: playwright install chromium
+pgserver>=0.1.4  # a throwaway local Postgres for TEST_DATABASE_URL, no Docker needed
+coverage>=7.18
+ruff>=0.17
+bandit>=1.9
+pip-audit>=2.10

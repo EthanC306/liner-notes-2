@@ -1,26 +1,40 @@
 # `docker compose up` -> http://localhost:8000 (SQLite, data kept in a volume).
-# `docker compose --profile postgres up` also starts Postgres; set DATABASE_URL in .env to use it.
+# `docker compose --profile postgres up` also starts Postgres. Then set, in .env:
+#   POSTGRES_PASSWORD=<a long random string>
+#   DATABASE_URL=postgresql+psycopg://liner:<the same password>@db:5432/linernotes
+#
+# For a public deployment put an HTTPS reverse proxy in front, set PUBLIC_URL=https://<your domain> and
+# FORWARDED_ALLOW_IPS=<the proxy's address>, and publish the app port only to that proxy.
 services:
   app:
     build: .
     image: ghcr.io/ethanc306/liner-notes-2:latest
-    ports: ["8000:8000"]
+    ports: ["127.0.0.1:8000:8000"]  # this machine only; a proxy or a tunnel exposes it, never the raw port
+    environment:
+      PUBLIC_URL: ${PUBLIC_URL:-http://localhost:8000}
     env_file:
       - path: .env
         required: false
     volumes: [appdata:/data]
-    extra_hosts: ["host.docker.internal:host-gateway"]  # lets the app reach Ollama on your machine
     restart: unless-stopped
+    # Least privilege: no Linux capabilities, no privilege escalation, and a read-only filesystem except /data.
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
 
   db:
     profiles: [postgres]
-    image: postgres:16
+    image: postgres:16@sha256:ce81150802644ddfac1db4da9e63be6f2a3818aa6ee98a7a28838aeea65dc37a  # same as CI
     environment:
       POSTGRES_USER: liner
-      POSTGRES_PASSWORD: liner
+      # Required: with it unset, the postgres image refuses to start (rather than run without a password).
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
       POSTGRES_DB: linernotes
-    ports: ["5432:5432"]
+    # No published port: only the app reaches it, over the compose network.
     volumes: [pgdata:/var/lib/postgresql/data]
+    restart: unless-stopped
+    security_opt: ["no-new-privileges:true"]
 
 volumes:
   appdata:

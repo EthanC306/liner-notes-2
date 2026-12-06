@@ -1,9 +1,13 @@
-"""All listening stats. Mostly SQL aggregations; the queries are portable (SQLite + Postgres)."""
+"""All listening stats. Mostly SQL aggregations; the queries are portable (SQLite + Postgres).
+
+Every function takes the profile id from the caller's session, never from the request, so one listener's
+numbers can't be asked for by another.
+"""
 import math
 from collections import Counter, defaultdict
 from datetime import timedelta
 
-from sqlalchemy import and_, case, func, select
+from sqlalchemy import and_, case, func, literal, select
 
 from db import ArtistInfo, LocalTag, Play, PlaylistTrack, TrackInfo
 
@@ -15,6 +19,19 @@ SKIP_MS = 30_000  # basic export has no skip flag; < 30s counts as a skip
 skip_expr = case((Play.skipped.is_not(None), case((Play.skipped, 1), else_=0)),
                  (Play.ms_played < SKIP_MS, 1), else_=0)
 minutes = func.sum(Play.ms_played) / 60000.0
+IN_BATCH = 500  # names per IN (...) list: SQLite caps bound parameters per statement
+
+
+def like_escape(text: str) -> str:
+    """Escape LIKE's wildcards so user text matches literally (use with escape="\\")."""
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def genre_artists(genre: str):
+    """Subquery: the artists tagged with exactly `genre`. Genres are stored comma-separated ("indie folk,indie"),
+    so the match is against ",<genre>," and "emo" never matches "emo rap" or "demo"."""
+    tagged = literal(",") + func.coalesce(ArtistInfo.genres, "") + literal(",")
+    return select(ArtistInfo.artist).where(tagged.like(f"%,{like_escape(genre.lower().strip())},%", escape="\\"))
 
 
 class Filters:
@@ -28,15 +45,18 @@ class Filters:
         if self.end:
             conds.append(Play.year <= self.end)
         if self.genre:
-            artists = [a for (a,) in s.execute(
-                select(ArtistInfo.artist).where(ArtistInfo.genres.like(f"%{self.genre}%")))]
-            conds.append(Play.artist.in_(artists))
+            conds.append(Play.artist.in_(genre_artists(self.genre)))
         return and_(*conds)
 
 
 def _artist_genres(s, artists) -> dict[str, list[str]]:
-    rows = s.execute(select(ArtistInfo.artist, ArtistInfo.genres).where(ArtistInfo.artist.in_(list(artists))))
-    return {a: [g for g in (gs or "").split(",") if g] for a, gs in rows}
+    """Genres per artist from the shared cache, looked up in batches so a big library stays within SQLite's limit."""
+    names, out = list(dict.fromkeys(artists)), {}
+    for i in range(0, len(names), IN_BATCH):
+        for a, gs in s.execute(select(ArtistInfo.artist, ArtistInfo.genres)
+                               .where(ArtistInfo.artist.in_(names[i:i + IN_BATCH]))):
+            out[a] = [g for g in (gs or "").split(",") if g]
+    return out
 
 
 def last_played(s, pid):
@@ -77,18 +97,29 @@ def top_artists(s, pid, f, by="minutes", limit=50):
              "genres": genres.get(a, [])[:3]} for a, n, m, first in rows]
 
 
-def timeline(s, pid, f, n_artists=6):
+def timeline(s, pid, f, per_month=5, ranked=10):
+    """Minutes per month across every artist. Anyone who makes a month's top `per_month` gets a line, so short
+    spikes show up; `ranking` holds each month's top `ranked` artists from all of them, biggest first."""
     w = f.where(s, pid)
-    top = [a for (a,) in s.execute(select(Play.artist).where(w).group_by(Play.artist)
-                                    .order_by(minutes.desc()).limit(n_artists))]
     months = [m for (m,) in s.execute(select(Play.month).where(w).distinct().order_by(Play.month))]
-    series = {a: dict.fromkeys(months, 0) for a in top}
-    for a, m, mins in s.execute(select(Play.artist, Play.month, minutes)
-                                .where(w, Play.artist.in_(top)).group_by(Play.artist, Play.month)):
-        series[a][m] = round(mins)
-    total = {m: round(v) for m, v in s.execute(select(Play.month, minutes).where(w).group_by(Play.month))}
-    return {"months": months, "total": [total.get(m, 0) for m in months],
-            "series": [{"artist": a, "data": list(series[a].values())} for a in top]}
+    by_month = defaultdict(list)
+    for a, m, mins in s.execute(select(Play.artist, Play.month, minutes).where(w).group_by(Play.artist, Play.month)):
+        by_month[m].append((round(mins), a))
+    for rows in by_month.values():
+        rows.sort(key=lambda r: (-r[0], r[1]))
+    peak = {}  # artist -> best minutes in a month where they ranked top `per_month`
+    for rows in by_month.values():
+        for mins, a in rows[:per_month]:
+            peak[a] = max(peak.get(a, 0), mins)
+    lined = sorted(peak, key=peak.get, reverse=True)
+    series = {a: dict.fromkeys(months, 0) for a in lined}
+    for m, rows in by_month.items():
+        for mins, a in rows:
+            if a in series:
+                series[a][m] = mins
+    return {"months": months, "total": [sum(r[0] for r in by_month[m]) for m in months],
+            "ranking": [[{"artist": a, "minutes": mins} for mins, a in by_month[m][:ranked]] for m in months],
+            "series": [{"artist": a, "data": list(series[a].values())} for a in lined]}
 
 
 def clock(s, pid, f):
@@ -142,23 +173,32 @@ def ghosts(s, pid, f, limit=25):
     for artist, n, recent, mins, last in rows:
         past = n - recent
         if past >= 15 and recent <= past * 0.03 and (end - last).days >= GHOST_MIN_DAYS:
-            peak = s.execute(select(Play.month, func.count()).where(Play.profile_id == pid, Play.artist == artist)
-                             .group_by(Play.month).order_by(func.count().desc()).limit(1)).first()
             out.append({"artist": artist, "plays": n, "minutes": round(mins), "recent_plays": recent,
-                        "peak_month": peak[0], "peak_plays": peak[1], "last_played": last.date().isoformat(),
-                        "days_gone": (end - last).days})
-    out.sort(key=lambda g: -g["minutes"])
-    return out[:limit]
+                        "last_played": last.date().isoformat(), "days_gone": (end - last).days})
+    out.sort(key=lambda g: (-g["minutes"], g["artist"]))
+    out = out[:limit]
+    # Each ghost's busiest month, for all of them in one query (ties go to the earlier month).
+    peaks: dict[str, tuple[int, str]] = {}
+    for artist, month, n in s.execute(select(Play.artist, Play.month, func.count())
+                                      .where(Play.profile_id == pid, Play.artist.in_([g["artist"] for g in out]))
+                                      .group_by(Play.artist, Play.month)):
+        best = peaks.get(artist)
+        if best is None or n > best[0] or (n == best[0] and month < best[1]):
+            peaks[artist] = (n, month)
+    for g in out:
+        g["peak_plays"], g["peak_month"] = peaks.get(g["artist"], (0, None))
+    return out
 
 
 def decades(s, pid, f):
-    rows = s.execute(select(Play.artist, Play.track, func.count()).where(f.where(s, pid))
-                     .group_by(Play.artist, Play.track)).all()
-    years = {k: y for k, y in s.execute(select(TrackInfo.key, TrackInfo.release_year)
-                                        .where(TrackInfo.release_year.is_not(None)))}
+    # Group this profile's plays per song first, then look each song's year up by primary key (the shared
+    # track_info cache is keyed "artist<TAB>track"), instead of loading the whole cache.
+    songs = (select(Play.artist, Play.track, func.count().label("n")).where(f.where(s, pid))
+             .group_by(Play.artist, Play.track).subquery())
+    rows = s.execute(select(songs.c.artist, songs.c.track, songs.c.n, TrackInfo.release_year)
+                     .outerjoin(TrackInfo, TrackInfo.key == songs.c.artist + literal("\t") + songs.c.track))
     dec, unknown, examples = Counter(), 0, defaultdict(Counter)
-    for artist, track, n in rows:
-        y = years.get(f"{artist}\t{track}")
+    for artist, track, n, y in rows:
         if y:
             d = f"{y // 10 * 10}s"
             dec[d] += n
@@ -212,6 +252,38 @@ def count_vs_love(s, pid, f):
     loved.sort(key=lambda r: (-len(r["playlists"]), -r["plays"]))
     tolerated.sort(key=lambda r: -r["skip_rate"] * r["plays"])
     return {"loved_rarely": loved[:30], "played_not_loved": tolerated[:30]}
+
+
+REPEAT_GAP = timedelta(days=2)  # plays of one song this close together are one stretch
+REPEAT_MIN = 8  # plays a stretch needs to count as being stuck on repeat
+
+
+def repeats(s, pid, f, limit=40):
+    """Songs you were stuck on: runs of one track where each play is within REPEAT_GAP of the last.
+
+    A song can have several phases if you came back to it later. Biggest phases first."""
+    rows = s.execute(select(Play.track, Play.artist, Play.played_at).where(f.where(s, pid))
+                     .order_by(Play.artist, Play.track, Play.played_at))
+    phases, run, key = [], [], None
+
+    def close():
+        if len(run) >= REPEAT_MIN:
+            days = Counter(t.date() for t in run)
+            peak_day, peak_plays = max(days.items(), key=lambda d: (d[1], d[0]))
+            phases.append({"track": key[0], "artist": key[1], "plays": len(run),
+                           "start": run[0].date().isoformat(), "end": run[-1].date().isoformat(),
+                           "days": (run[-1].date() - run[0].date()).days + 1, "active_days": len(days),
+                           "peak_day": peak_day.isoformat(), "peak_day_plays": peak_plays})
+
+    for track, artist, at in rows:
+        if (track, artist) != key or at - run[-1] > REPEAT_GAP:
+            close()
+            run, key = [], (track, artist)
+        run.append(at)
+    close()
+    # Most plays first; a tighter stretch wins a tie.
+    phases.sort(key=lambda p: (-p["plays"], p["days"]))
+    return phases[:limit]
 
 
 def skips(s, pid, f):

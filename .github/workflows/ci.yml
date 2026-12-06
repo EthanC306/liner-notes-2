@@ -5,29 +5,123 @@ on:
     branches: [main]
   pull_request:
 
+# Read-only by default; no job here needs to write anything.
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+# Every action is pinned to a full commit SHA (the tag it was is in the comment): a tag can be moved to other code,
+# a commit can't. Dependabot keeps these up to date.
 jobs:
-  test:
+  checks:
+    name: Lint, static analysis, dependency audit
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
         with:
           python-version: "3.12"
-          cache: pip
-      - run: pip install -r requirements.txt
-      - run: pytest -q
+      - run: pip install --require-hashes -r requirements-dev.txt
+      - name: Ruff (lint)
+        run: ruff check backend scripts tests
+      - name: Bandit (security lint)
+        run: bandit -q -c pyproject.toml -r backend scripts
+      - name: pip-audit (known vulnerabilities in the locked dependencies)
+        run: pip-audit --require-hashes --disable-pip -r requirements.txt
+      - name: The locks match their .in files
+        # Re-resolve starting from the committed pins (uv keeps the pins already in the output file while they still
+        # satisfy the .in), so this fails when a .in changes without `make lock`, not whenever a new version is
+        # released upstream. Upgrades come through Dependabot.
+        run: |
+          pip install uv==0.13.13
+          cp requirements.txt /tmp/req.txt
+          cp requirements-dev.txt /tmp/req-dev.txt
+          uv pip compile --universal --generate-hashes --python-version 3.12 requirements.in -o /tmp/req.txt -q
+          uv pip compile --universal --generate-hashes --python-version 3.12 requirements-dev.in -o /tmp/req-dev.txt -q
+          diff <(grep -v '^#' requirements.txt) <(grep -v '^#' /tmp/req.txt)
+          diff <(grep -v '^#' requirements-dev.txt) <(grep -v '^#' /tmp/req-dev.txt)
+
+  test:
+    name: Tests (${{ matrix.database }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        database: [sqlite, postgres]
+    services:
+      postgres:
+        image: postgres:16@sha256:ce81150802644ddfac1db4da9e63be6f2a3818aa6ee98a7a28838aeea65dc37a
+        env:
+          POSTGRES_PASSWORD: postgres  # a throwaway database inside this job
+          POSTGRES_DB: ln_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 2s --health-timeout 5s --health-retries 20
+    env:
+      TEST_DATABASE_URL: ${{ matrix.database == 'postgres' && 'postgresql+psycopg://postgres:postgres@localhost:5432/ln_test' || '' }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020  # v4.4.0
+        with:
+          node-version: "24"  # the frontend's unit tests (node --test), run from the Python suite
+      - run: pip install --require-hashes -r requirements-dev.txt
+      - name: Unit, API, security, migration and concurrency tests (with coverage)
+        run: |
+          coverage run --source=backend -m pytest -q
+          coverage report --skip-covered --sort=cover
+      - name: Load and concurrency against a 3-worker server
+        run: pytest -q -m stress -s
+
+  browser:
+    name: Browser tests (Playwright, Chromium)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
+        with:
+          python-version: "3.12"
+      - run: pip install --require-hashes -r requirements-dev.txt
+      - run: python -m playwright install --with-deps chromium
+      - run: python scripts/make_sample_export.py && python scripts/make_sample_export.py --friend
+      - run: pytest -q -m e2e
 
   docker:
+    name: Container image
     runs-on: ubuntu-latest
-    needs: test
+    needs: [checks, test]
     steps:
-      - uses: actions/checkout@v4
-      - name: Build image
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Build
         run: docker build -t liner-notes:ci .
-      - name: Smoke test
+      - name: Refuses to start without PUBLIC_URL
         run: |
-          docker run -d --name app -p 8000:8000 liner-notes:ci
-          for i in $(seq 1 30); do curl -sf localhost:8000/ >/dev/null && break; sleep 1; done
-          curl -sf -X POST localhost:8000/api/demo | grep -q friend_key
+          if docker run --rm liner-notes:ci 2>&1 | tee /tmp/out | grep -q "PUBLIC_URL is required"; then exit 0; fi
+          cat /tmp/out; exit 1
+      - name: Smoke test, locked down as in docker-compose.yml
+        run: |
+          docker run -d --name app -p 127.0.0.1:8000:8000 -e PUBLIC_URL=http://localhost:8000 \
+            --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges:true liner-notes:ci
+          for i in $(seq 1 60); do curl -sf localhost:8000/healthz >/dev/null && break; sleep 1; done
+          curl -sf localhost:8000/readyz | grep -q ready
+          test "$(docker exec app id -u)" != "0"                       # not root
+          ! curl -sI localhost:8000/ | grep -qi '^server:'             # no Server header
+          test "$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: evil.example' localhost:8000/)" = 400
+          docker exec app sh -c 'stat -c %a /data/linernotes.db' | grep -qx 600
+          for i in $(seq 1 60); do [ "$(docker inspect -f '{{.State.Health.Status}}' app)" = healthy ] && break; sleep 2; done
+          test "$(docker inspect -f '{{.State.Health.Status}}' app)" = healthy
       - if: failure()
-        run: docker logs app
+        run: docker logs app || true

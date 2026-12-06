@@ -11,13 +11,21 @@ breaks things shows up reliably. Every case here failed before the fix it guards
   the upload with a foreign-key error on SQLite. Now the upload either finishes first and is erased along with
   the rest, or gets a clean 409.
 * Per-profile caps (mixtapes, local tags) hold exactly when many saves arrive at once.
+* MusicBrainz turns are booked in the database, so several server processes together send one request per
+  interval. Each process used to pace only itself, so N processes sent N.
 """
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+import sys
 import threading
+import time
 import uuid
 from datetime import datetime
+from itertools import pairwise
+from pathlib import Path
 
 import pytest
 from fastapi import HTTPException
@@ -314,3 +322,60 @@ def test_per_profile_caps_hold_under_concurrent_saves(monkeypatch, cap, model, s
         assert count(model, profile_id=pid) == 5
         assert len(errors) == 7 and all(isinstance(e, HTTPException) and e.status_code == 409 for e in errors), errors
 
+
+# ---------- MusicBrainz pacing, shared by every server process ----------
+BACKEND = Path(enrich.__file__).resolve().parent
+BOOK_SLOTS = """
+import sys
+sys.path.insert(0, sys.argv[1])
+from datetime import timedelta
+from db import SessionLocal, reserve_slot
+for _ in range(int(sys.argv[3])):
+    with SessionLocal() as s:
+        start = reserve_slot(s, sys.argv[2], timedelta(seconds=0.25))
+        s.commit()
+    print(start.isoformat())
+"""
+
+
+def test_request_slots_are_spaced_across_processes():
+    """Four server processes booking turns for one service at the same moment get distinct start times, each at
+    least the interval after the one before, so together they send one request per interval, not one each."""
+    name = f"test-{uuid.uuid4().hex[:8]}"
+    procs = [subprocess.Popen([sys.executable, "-c", BOOK_SLOTS, str(BACKEND), name, "5"], env=os.environ,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for _ in range(4)]
+    outs = [p.communicate(timeout=120) for p in procs]
+    assert all(p.returncode == 0 for p in procs), [err for _, err in outs]
+    starts = sorted(datetime.fromisoformat(line) for out, _ in outs for line in out.split())
+    assert len(starts) == 20
+    gaps = [(later - earlier).total_seconds() for earlier, later in pairwise(starts)]
+    assert min(gaps) >= 0.25 - 1e-6, gaps
+
+
+def test_release_year_lookups_wait_their_turn(monkeypatch):
+    """lookup_release_year books a turn before every MusicBrainz request, so lookups running at once (here
+    threads; across processes the booking is the same) start at least MUSICBRAINZ_INTERVAL apart."""
+    monkeypatch.setattr(settings, "musicbrainz_enabled", True)
+    monkeypatch.setattr(enrich, "MUSICBRAINZ_INTERVAL", 0.2)
+    sent = []
+
+    class Answer:
+        def json(self):
+            return {"recordings": [{"first-release-date": "1999-04-01"}]}
+
+    def fake_get(url, **_kwargs):
+        assert url.startswith("https://musicbrainz.org/")
+        sent.append(time.monotonic())
+        return Answer()
+
+    monkeypatch.setattr(enrich.httpx, "get", fake_get)
+    years = []
+
+    def lookup(barrier):
+        barrier.wait()
+        years.append(enrich.lookup_release_year("Band", "Song"))
+
+    assert race(*(lookup for _ in range(4))) == []
+    assert years == [1999] * 4
+    sent.sort()
+    assert sent[-1] - sent[0] >= 3 * 0.2 - 0.05, [round(t - sent[0], 3) for t in sent]

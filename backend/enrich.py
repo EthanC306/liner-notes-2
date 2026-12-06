@@ -4,9 +4,10 @@ Last.fm: artist genres (top tags), similar artists, artist top tracks.  Needs LA
 MusicBrainz: track release year.  No key; at most 1 request per second (their rule).
 Results are cached in artist_info / track_info / artist_top_tracks, so each lookup happens once for everyone.
 
-Profile enrichment runs on ONE background worker thread fed by a queue, never on the request thread pool: a burst
-of uploads queues work instead of tying up the threads that serve pages, and MusicBrainz sees one request per
-second from this process however many uploads arrive.
+Profile enrichment runs on ONE background worker thread per process, fed by a queue, never on the request thread
+pool: a burst of uploads queues work instead of tying up the threads that serve pages. MusicBrainz turns are booked
+in the database (wait_for_musicbrainz), so it sees one request per second from the whole deployment, however many
+server processes and uploads there are.
 """
 from __future__ import annotations
 
@@ -15,18 +16,19 @@ import queue
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
 
 import httpx
 from sqlalchemy import func, select
 
 from config import settings
-from db import ArtistInfo, ArtistTopTracks, Play, SessionLocal, TrackInfo, upsert
+from db import ArtistInfo, ArtistTopTracks, Play, SessionLocal, TrackInfo, reserve_slot, upsert, utcnow
 from validation import clean_text, year_of
 
 log = logging.getLogger("linernotes.enrich")
 
 JUNK_TAGS = {"seen live", "favorites", "favourite", "love", "awesome", "beautiful", "albums i own"}
-MUSICBRAINZ_INTERVAL = 1.1  # seconds between MusicBrainz requests
+MUSICBRAINZ_INTERVAL = 1.1  # seconds between MusicBrainz request starts, across all server processes
 
 
 def _user_agent() -> dict[str, str]:
@@ -72,10 +74,23 @@ def _lucene_phrase(text: str) -> str:
     return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
+def wait_for_musicbrainz(interval: float | None = None) -> None:
+    """Wait until this process may send its next MusicBrainz request. Turns are booked in the database
+    (db.reserve_slot), so all server processes together stay at one request per MUSICBRAINZ_INTERVAL, not one each."""
+    gap = timedelta(seconds=MUSICBRAINZ_INTERVAL if interval is None else interval)
+    with SessionLocal() as s:
+        start = reserve_slot(s, "musicbrainz", gap)
+        s.commit()
+    wait = (start - utcnow()).total_seconds()
+    if wait > 0:
+        time.sleep(wait)
+
+
 def lookup_release_year(artist: str, track: str) -> int | None:
     if not settings.musicbrainz_enabled:
         return None
     query = f"recording:{_lucene_phrase(track)} AND artist:{_lucene_phrase(artist)}"
+    wait_for_musicbrainz()
     try:
         r = httpx.get("https://musicbrainz.org/ws/2/recording", headers=_user_agent(), timeout=10,
                       params={"query": query, "fmt": "json", "limit": 5})
@@ -84,8 +99,6 @@ def lookup_release_year(artist: str, track: str) -> int | None:
         return min(years) if years else None
     except (httpx.HTTPError, ValueError, AttributeError, TypeError):
         return None
-    finally:
-        time.sleep(MUSICBRAINZ_INTERVAL)
 
 
 def _fetch_top_tracks(artist: str) -> list[str] | None:

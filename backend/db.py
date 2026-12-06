@@ -7,11 +7,11 @@ Datetimes are stored as naive UTC (see `utcnow`).
 import logging
 import sqlite3
 import time
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import (
     Boolean, Column, DateTime, ForeignKey, Index, Integer, String, Text, UniqueConstraint, create_engine, delete, event,
-    update,
+    select, update,
 )
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -241,6 +241,14 @@ class TrackInfo(Base):
     looked_up = Column(Boolean, default=False)
 
 
+class UpstreamPacing(Base):
+    """When the next request to a rate-limited outside service may start, shared by every server process. One row
+    per service (just "musicbrainz" today). See reserve_slot."""
+    __tablename__ = "upstream_pacing"
+    name = Column(String(32), primary_key=True)
+    next_at = Column(DateTime, nullable=False)
+
+
 class LocalTag(Base):
     __tablename__ = "local_tags"
     id = Column(Integer, primary_key=True)
@@ -296,6 +304,23 @@ def upsert(s, model, rows) -> None:
     columns = [c for c in next(iter(by_key.values())) if c not in keys]
     s.execute(insert.on_conflict_do_update(index_elements=keys, set_={c: insert.excluded[c] for c in columns})
               if columns else insert.on_conflict_do_nothing(index_elements=keys), list(by_key.values()))
+
+
+def reserve_slot(s, name: str, gap: timedelta) -> datetime:
+    """Book the next start time for a request to the service `name`, at least `gap` after the previous booking by
+    any process, and return it (now, if the service is idle). The caller commits, then waits until that time.
+
+    Booking is read-modify-write on one row, so it runs under the row's write lock (the same no-op UPDATE as
+    lock_profile): two processes booking at once get consecutive slots, never the same one. Times come from each
+    process's clock, so processes on different machines need synchronized clocks (NTP)."""
+    pacing = UpstreamPacing.__table__
+    now = utcnow()
+    insert = (pg_insert if s.get_bind().dialect.name == "postgresql" else sqlite_insert)(pacing)
+    s.execute(insert.values(name=name, next_at=now).on_conflict_do_nothing(index_elements=["name"]))
+    s.execute(update(pacing).where(pacing.c.name == name).values(next_at=pacing.c.next_at))  # take the lock
+    start = max(s.scalar(select(pacing.c.next_at).where(pacing.c.name == name)), now)
+    s.execute(update(pacing).where(pacing.c.name == name).values(next_at=start + gap))
+    return start
 
 
 def delete_profile(s, profile_id: int) -> None:

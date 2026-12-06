@@ -1,63 +1,99 @@
-"""Every external call lives here, so a source can be swapped if an API changes.
+"""Every external metadata call lives here, so a source can be swapped if an API changes.
 
 Last.fm: artist genres (top tags), similar artists, artist top tracks.  Needs LASTFM_API_KEY.
-MusicBrainz: track release year.  No key; 1 request/sec limit.
-Results are cached in artist_info / track_info so each lookup happens once.
+MusicBrainz: track release year.  No key; at most 1 request per second (their rule).
+Results are cached in artist_info / track_info / artist_top_tracks, so each lookup happens once for everyone.
+
+Profile enrichment runs on ONE background worker thread fed by a queue, never on the request thread pool: a burst
+of uploads queues work instead of tying up the threads that serve pages, and MusicBrainz sees one request per
+second from this process however many uploads arrive.
 """
-import os
+from __future__ import annotations
+
+import logging
+import queue
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
 import httpx
 from sqlalchemy import func, select
 
-from db import ArtistInfo, ArtistTopTracks, Play, SessionLocal, TrackInfo
+from config import settings
+from db import ArtistInfo, ArtistTopTracks, Play, SessionLocal, TrackInfo, upsert
+from validation import clean_text, year_of
 
-LASTFM_KEY = os.getenv("LASTFM_API_KEY", "")
-UA = {"User-Agent": "LinerNotes/0.1 (class project)"}
+log = logging.getLogger("linernotes.enrich")
+
 JUNK_TAGS = {"seen live", "favorites", "favourite", "love", "awesome", "beautiful", "albums i own"}
+MUSICBRAINZ_INTERVAL = 1.1  # seconds between MusicBrainz requests
+
+
+def _user_agent() -> dict[str, str]:
+    # MusicBrainz asks every client to identify itself with a way to reach its operator.
+    contact = settings.public_url or "https://github.com/EthanC306/liner-notes-2"
+    return {"User-Agent": f"LinerNotes/1.0 (+{contact})"}
 
 
 def _lastfm(method: str, **params):
-    if not LASTFM_KEY:
+    if not settings.lastfm_api_key:
         return None
     try:
-        r = httpx.get("https://ws.audioscrobbler.com/2.0/", timeout=10, headers=UA,
-                      params={"method": method, "api_key": LASTFM_KEY, "format": "json", **params})
+        r = httpx.get("https://ws.audioscrobbler.com/2.0/", timeout=10, headers=_user_agent(),
+                      params={"method": method, "api_key": settings.lastfm_api_key, "format": "json", **params})
         return r.json() if r.status_code == 200 else None
-    except httpx.HTTPError:
+    except (httpx.HTTPError, ValueError):
         return None
+
+
+def _names(items, limit: int) -> list[str]:
+    """Clean names out of a Last.fm list, skipping anything malformed."""
+    out = []
+    for item in items if isinstance(items, list) else []:
+        name = clean_text(item.get("name") if isinstance(item, dict) else None, 300)
+        if name:
+            out.append(name)
+        if len(out) >= limit:
+            break
+    return out
 
 
 def lookup_artist(name: str) -> tuple[str, str]:
     tags = _lastfm("artist.gettoptags", artist=name) or {}
-    genres = [t["name"].lower() for t in tags.get("toptags", {}).get("tag", [])[:8]
-              if t["name"].lower() not in JUNK_TAGS and not t["name"].isdigit()][:4]
+    genres = [t.lower() for t in _names((tags.get("toptags") or {}).get("tag"), 8)
+              if t.lower() not in JUNK_TAGS and not t.isdigit() and "," not in t and "|" not in t][:4]
     sim = _lastfm("artist.getsimilar", artist=name, limit=15) or {}
-    similar = [a["name"] for a in sim.get("similarartists", {}).get("artist", [])]
+    similar = [a for a in _names((sim.get("similarartists") or {}).get("artist"), 15) if "|" not in a]
     return ",".join(genres), "|".join(similar)
 
 
+def _lucene_phrase(text: str) -> str:
+    """Quote text for a Lucene phrase query: only the backslash and the quote are special inside quotes."""
+    return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
 def lookup_release_year(artist: str, track: str) -> int | None:
-    q = f'recording:"{track}" AND artist:"{artist}"'
+    if not settings.musicbrainz_enabled:
+        return None
+    query = f"recording:{_lucene_phrase(track)} AND artist:{_lucene_phrase(artist)}"
     try:
-        r = httpx.get("https://musicbrainz.org/ws/2/recording", headers=UA, timeout=10,
-                      params={"query": q, "fmt": "json", "limit": 5})
-        years = [int(rec["first-release-date"][:4]) for rec in r.json().get("recordings", [])
-                 if rec.get("first-release-date", "")[:4].isdigit()]
+        r = httpx.get("https://musicbrainz.org/ws/2/recording", headers=_user_agent(), timeout=10,
+                      params={"query": query, "fmt": "json", "limit": 5})
+        years = [year for rec in r.json().get("recordings", [])
+                 if isinstance(rec, dict) and (year := year_of(rec.get("first-release-date")))]
         return min(years) if years else None
-    except (httpx.HTTPError, ValueError):
+    except (httpx.HTTPError, ValueError, AttributeError, TypeError):
         return None
     finally:
-        time.sleep(1.1)  # MusicBrainz rate limit
+        time.sleep(MUSICBRAINZ_INTERVAL)
 
 
 def _fetch_top_tracks(artist: str) -> list[str] | None:
     """None means the request failed (don't cache); [] means Last.fm has nothing."""
     data = _lastfm("artist.gettoptracks", artist=artist, limit=5)
-    if data is None or "toptracks" not in data:
+    if not isinstance(data, dict) or not isinstance(data.get("toptracks"), dict):
         return None
-    return [t["name"] for t in data["toptracks"].get("track", [])]
+    return [t for t in _names(data["toptracks"].get("track"), 5) if "|" not in t]
 
 
 def top_tracks_many(s, artists: list[str]) -> dict[str, list[str]]:
@@ -68,12 +104,16 @@ def top_tracks_many(s, artists: list[str]) -> dict[str, list[str]]:
     out = {r.artist: [t for t in r.tracks.split("|") if t]
            for r in s.scalars(select(ArtistTopTracks).where(ArtistTopTracks.artist.in_(artists)))}
     misses = [a for a in artists if a not in out]
-    if misses and LASTFM_KEY:
+    if misses and settings.lastfm_api_key:
+        found = {}
         with ThreadPoolExecutor(max_workers=8) as pool:
-            for artist, tracks in zip(misses, pool.map(_fetch_top_tracks, misses)):
+            for artist, tracks in zip(misses, pool.map(_fetch_top_tracks, misses), strict=True):
                 if tracks is not None:
-                    out[artist] = tracks
-                    s.merge(ArtistTopTracks(artist=artist, tracks="|".join(tracks)))
+                    found[artist] = tracks
+        out.update(found)
+        # The caches below are shared by everyone, and other requests (and the other workers' enrichment
+        # threads) may be saving the same artist right now: upsert, never read-then-insert.
+        upsert(s, ArtistTopTracks, [{"artist": a, "tracks": "|".join(t)} for a, t in found.items()])
         s.commit()
     return {a: out.get(a, []) for a in artists}
 
@@ -82,22 +122,23 @@ def artist_top_tracks(s, artist: str, limit: int = 5) -> list[str]:
     return top_tracks_many(s, [artist])[artist][:limit]
 
 
-def enrich_profile(profile_id: int, max_tracks: int = 150):
-    """Background job: fill artist genres and release years for this profile's most-played music."""
+def enrich_profile(profile_id: int, max_tracks: int = 150) -> None:
+    """Fill artist genres and release years for this profile's most-played music. Runs on the worker thread."""
     with SessionLocal() as s:
-        artists = [a for (a,) in s.execute(
-            select(Play.artist).where(Play.profile_id == profile_id)
-            .group_by(Play.artist).order_by(func.count().desc()).limit(200))]
-        for a in artists:
-            info = s.get(ArtistInfo, a)
-            if info and info.looked_up:
-                continue
-            if not LASTFM_KEY:
-                break
-            genres, similar = lookup_artist(a)
-            s.merge(ArtistInfo(artist=a, genres=genres, similar=similar, looked_up=True))
-            s.commit()
+        if settings.lastfm_api_key:
+            artists = [a for (a,) in s.execute(
+                select(Play.artist).where(Play.profile_id == profile_id)
+                .group_by(Play.artist).order_by(func.count().desc()).limit(200))]
+            for a in artists:
+                info = s.get(ArtistInfo, a)
+                if info and info.looked_up:
+                    continue
+                genres, similar = lookup_artist(a)
+                upsert(s, ArtistInfo, [{"artist": a, "genres": genres, "similar": similar, "looked_up": True}])
+                s.commit()
 
+        if not settings.musicbrainz_enabled:
+            return
         tracks = s.execute(
             select(Play.artist, Play.track).where(Play.profile_id == profile_id)
             .group_by(Play.artist, Play.track).order_by(func.count().desc()).limit(max_tracks)).all()
@@ -106,5 +147,45 @@ def enrich_profile(profile_id: int, max_tracks: int = 150):
             info = s.get(TrackInfo, key)
             if info and info.looked_up:
                 continue
-            s.merge(TrackInfo(key=key, release_year=lookup_release_year(artist, track), looked_up=True))
+            upsert(s, TrackInfo, [{"key": key, "release_year": lookup_release_year(artist, track), "looked_up": True}])
             s.commit()
+
+
+# ---------- the worker ----------
+_queue: queue.Queue[int] = queue.Queue()
+_queued: set[int] = set()  # profiles waiting in the queue, so a burst of uploads queues each profile once
+_lock = threading.Lock()
+_worker: threading.Thread | None = None
+
+
+def schedule(profile_id: int) -> None:
+    """Enrich a profile in the background. Cheap and non-blocking; duplicates of a queued profile are dropped."""
+    global _worker
+    if not settings.enrichment_enabled:
+        return
+    with _lock:
+        if profile_id in _queued:
+            return
+        _queued.add(profile_id)
+        if _worker is None or not _worker.is_alive():
+            _worker = threading.Thread(target=_work, name="enrichment", daemon=True)
+            _worker.start()
+    _queue.put(profile_id)
+
+
+def _work() -> None:
+    while True:
+        profile_id = _queue.get()
+        with _lock:
+            _queued.discard(profile_id)  # an upload arriving mid-run queues the profile again: nothing is missed
+        try:
+            enrich_profile(profile_id)
+        except Exception:
+            log.exception("Enriching profile %s failed", profile_id)
+        finally:
+            _queue.task_done()
+
+
+def pending() -> int:
+    """Profiles waiting for enrichment (for health checks and tests)."""
+    return _queue.unfinished_tasks

@@ -11,7 +11,7 @@ from sqlalchemy.exc import OperationalError
 import main
 import middleware
 import ratelimit
-from conftest import make_client
+from conftest import PASSWORD, make_client, unique_email
 from helpers import api_operations
 
 PATH_PARAMS = {"{slug}": "abcdefgh", "{tag_id}": "1"}
@@ -245,6 +245,26 @@ def test_ipv6_clients_share_a_budget_per_64(monkeypatch):
         assert c.get("/api/spotify/status").status_code == 429
     with make_client(ip="2001:db8:aa:cc::1") as c:  # a different /64
         assert c.get("/api/spotify/status").status_code == 200
+
+
+# ---------- per-profile write limit ----------
+def test_mixtape_and_local_tag_writes_share_a_per_profile_limit(monkeypatch, client, user, new_client):
+    """Saving and deleting mixtapes and local tags count against one per-profile budget ("write"). Reads don't,
+    and other profiles keep their own budget."""
+    monkeypatch.setitem(ratelimit.LIMITS, "write", ratelimit.Limit(4, 60))
+    tag = {"artist": "Band", "city": "Athens"}
+    mix = {"title": "Mix", "tracks": [{"track": "Song", "artist": "Band"}]}
+    tag_id = client.post("/api/local", json=tag).json()[0]["id"]
+    slug = client.post("/api/mixtape", json=mix).json()["slug"]
+    assert client.delete(f"/api/local/{tag_id}").status_code == 200
+    assert client.delete(f"/api/mixtape/{slug}").status_code == 200
+    for r in (client.post("/api/local", json=tag), client.post("/api/mixtape", json=mix),
+              client.delete(f"/api/mixtape/{slug}"), client.delete(f"/api/local/{tag_id}")):
+        assert r.status_code == 429 and int(r.headers["retry-after"]) >= 1
+    assert client.get("/api/mixtapes").status_code == 200  # reads aren't counted
+    other = new_client()
+    other.post("/api/auth/signup", json={"email": unique_email("other"), "password": PASSWORD, "name": "Other"})
+    assert other.post("/api/local", json=tag).status_code == 200
 
 
 # ---------- canonical host (development only) ----------

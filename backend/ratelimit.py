@@ -49,7 +49,7 @@ LIMITS: dict[str, Limit] = {
     "demo": Limit(20, 60),  # demo sessions, per IP
     "compare": Limit(30, 60),  # share-code lookups, per profile
     "export": Limit(5, 3600),  # full data exports, per profile
-    "write": Limit(120, 60),  # saving mixtapes, tags and other small writes, per profile
+    "write": Limit(120, 60),  # saving and deleting mixtapes and local tags, per profile
 }
 
 

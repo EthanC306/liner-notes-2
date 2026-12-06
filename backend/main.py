@@ -569,6 +569,7 @@ class MixtapeIn(BaseModel):
 
 @app.post("/api/mixtape")
 def mixtape_save(body: MixtapeIn, profile: Profile = Depends(writable_profile), s=Depends(get_db)):
+    ratelimit.check("write", f"profile:{profile.id}")
     tracks = [{"track": clean_text(t.track, 300), "artist": clean_text(t.artist, 300), "uri": track_uri(t.uri) or "",
                "era": clean_text(t.era, 60), "note": clean_text(t.note, 300)} for t in body.tracks]
     tracks = [t for t in tracks if t["track"]]
@@ -608,6 +609,7 @@ def mixtape_shared(slug: Annotated[str, Path(pattern=SLUG_PATTERN)], s=Depends(g
 @app.delete("/api/mixtape/{slug}")
 def mixtape_delete(slug: Annotated[str, Path(pattern=SLUG_PATTERN)], profile: Profile = Depends(writable_profile),
                    s=Depends(get_db)):
+    ratelimit.check("write", f"profile:{profile.id}")
     gone = s.execute(delete(Mixtape).where(Mixtape.slug == slug, Mixtape.profile_id == profile.id)).rowcount
     s.commit()
     return {"deleted": bool(gone)}
@@ -628,6 +630,7 @@ def local_list(profile: Profile = Depends(current_profile), s=Depends(get_db)):
 
 @app.post("/api/local")
 def local_add(body: LocalIn, profile: Profile = Depends(writable_profile), s=Depends(get_db)):
+    ratelimit.check("write", f"profile:{profile.id}")
     artist, city = clean_text(body.artist, 300), clean_text(body.city, 120)
     if not artist or not city:
         raise HTTPException(400, "Enter an artist and a city.")
@@ -642,6 +645,7 @@ def local_add(body: LocalIn, profile: Profile = Depends(writable_profile), s=Dep
 @app.delete("/api/local/{tag_id}")
 def local_delete(tag_id: Annotated[int, Path(ge=1, le=2**31 - 1)], profile: Profile = Depends(writable_profile),
                  s=Depends(get_db)):
+    ratelimit.check("write", f"profile:{profile.id}")
     s.execute(delete(LocalTag).where(LocalTag.id == tag_id, LocalTag.profile_id == profile.id))
     s.commit()
     return stats.local_scene(s, profile.id)

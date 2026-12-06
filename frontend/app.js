@@ -1,14 +1,27 @@
-// Liner Notes frontend: vanilla JS + Chart.js.
+// Liner Notes frontend: vanilla JS + Chart.js, no build step. Pure helpers (escaping, Markdown, reading return
+// URLs) live in lib.js, where tests/frontend can run them in Node.
+//
+// How the page talks to the server (see backend/sessions.py and backend/middleware.py):
+// * Who you are lives in an HttpOnly session cookie that scripts can't read. Nothing secret is kept in
+//   localStorage, so even an injected script couldn't walk off with a login.
+// * Every request carries `X-Requested-With: LinerNotes`. The server refuses changes without it, and a page on
+//   another site can't add it: that stops cross-site request forgery.
+// * Everything put on the page goes through esc() or md(). Song and artist names come from uploaded files and
+//   chat replies from Claude, so none of it is trusted as HTML.
+"use strict";
+
+const { esc, md, spotifyErrorMessage, resetTokenFrom } = window.LinerNotes;
 const $ = (sel, root = document) => root.querySelector(sel);
-const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 const fmt = (n) => Number(n).toLocaleString();
-const KEY_STORE = "linernotes.key";
+const MIN_PASSWORD = 15;  // security.MIN_PASSWORD_LENGTH. The server enforces it; this only warns sooner.
 
-let key = null;
+// Whoever is logged in, as /api/me describes them ({name, email, is_guest, is_demo, share_code, ...}), or null.
+let me = null;
+// Bumped whenever the person behind the page changes (log in, log out, a new guest, delete). Cached answers, the
+// chat and requests still in flight belong to the old number, so nothing from one session shows up in the next.
+let sessionGen = 0;
+let bootedGen = -1;  // the sessionGen the app shell (header, filters, nav) was last built for
 let charts = [];
-
-function getKey() { try { return localStorage.getItem(KEY_STORE); } catch { return null; } }
-function setKey(k) { if (k !== key) resetChat(); key = k; try { k ? localStorage.setItem(KEY_STORE, k) : localStorage.removeItem(KEY_STORE); } catch {} }
 
 function toast(msg) {
   const t = $("#toast");
@@ -16,60 +29,123 @@ function toast(msg) {
   clearTimeout(toast.timer); toast.timer = setTimeout(() => (t.hidden = true), 3200);
 }
 
-// GET responses are cached per profile + URL (filters are in the URL), so revisiting a tab is instant.
+// ---------- Talking to the server ----------
+// GET responses are cached per session + URL (filters are in the URL), so revisiting a tab is instant.
 // Any write (upload, save, delete, tag) clears the cache, since it can change what the stats say.
 const cache = new Map();
 
 function api(path, opts = {}) {
   const method = (opts.method || "GET").toUpperCase();
   if (method !== "GET") { cache.clear(); return fetchApi(path, opts); }
-  const k = `${key}|${path}`;
+  const k = `${sessionGen}|${path}`;
   if (!cache.has(k)) cache.set(k, fetchApi(path, opts).catch((e) => { cache.delete(k); throw e; }));
   return cache.get(k);
 }
 
-async function fetchApi(path, opts = {}) {
-  const headers = { ...(opts.headers || {}) };
-  if (key) headers["X-Profile-Key"] = key;
-  const res = await fetch(path, { ...opts, headers });
-  // A saved key the server doesn't recognize (e.g. a fresh database) can't recover: sign out cleanly.
-  // Callers that check the key themselves pass `probe: true` and handle the failure.
-  if (res.status === 401 && key && headers["X-Profile-Key"] === key && !opts.probe) {
-    logout("Your session isn't valid on this server anymore. Please log in again.");
-    throw new Error("Session expired");
+class ApiError extends Error {
+  constructor(message, status) { super(message); this.name = "ApiError"; this.status = status; }
+}
+
+async function fetchApi(path, { probe = false, headers = {}, ...init } = {}) {
+  const gen = sessionGen;
+  let res;
+  try {
+    res = await fetch(path, { ...init, credentials: "same-origin",
+                              headers: { "X-Requested-With": "LinerNotes", ...headers } });
+  } catch {
+    throw new ApiError("Couldn't reach Liner Notes. Check your connection and try again.", 0);
+  }
+  // The session ended on the server (it expired, or was ended from another device). Callers that expect a 401
+  // pass `probe: true` and handle it themselves.
+  if (res.status === 401 && me && gen === sessionGen && !probe) {
+    leaveSession("Your session has ended. Please log in again.");
+    throw new ApiError("Your session has ended.", 401);
   }
   if (!res.ok) {
-    let detail = res.statusText;
-    try { detail = (await res.json()).detail || detail; } catch {}
-    throw new Error(detail);
+    let detail = res.statusText || `Something went wrong (${res.status}).`;
+    try { const body = await res.json(); if (typeof body.detail === "string") detail = body.detail; } catch {}
+    throw new ApiError(detail, res.status);
   }
   return (res.headers.get("content-type") || "").includes("json") ? res.json() : res.text();
 }
 
-function filterQuery() {
-  const p = new URLSearchParams();
-  for (const [id, name] of [["f-start", "start"], ["f-end", "end"], ["f-genre", "genre"]]) {
-    const v = $("#" + id).value; if (v) p.set(name, v);
-  }
-  return p.toString();
+// Follow a redirect the server handed us, but only to this site or an https page (Spotify's login).
+function leaveTo(url) {
+  const u = new URL(url, location.href);
+  if (u.origin !== location.origin && u.protocol !== "https:") throw new Error("Unexpected redirect.");
+  location.assign(u.href);
 }
-const stat = (name, extra = "") => api(`/api/stats/${name}?${filterQuery()}${extra}`);
 
-function css(name) { return getComputedStyle(document.documentElement).getPropertyValue(name).trim(); }
-const palette = () => ["--c1", "--c2", "--c3", "--c4", "--c5", "--c6"].map(css);
+// "Connect Spotify": the server sets up a single-use login and sends us to Spotify (in test mode, straight back).
+async function connectSpotify(btn, report = toast) {
+  btn.disabled = true;
+  try { leaveTo((await api("/api/spotify/start", { method: "POST" })).url); }
+  catch (e) { report(e.message); btn.disabled = false; }
+}
 
-function chart(canvas, config) {
-  Chart.defaults.font.family = "JetBrains Mono, monospace";
-  Chart.defaults.color = css("--ink-2");
-  Chart.defaults.borderColor = css("--rule");
-  const c = new Chart(canvas, config);
-  charts.push(c);
-  return c;
+// ---------- Sessions ----------
+// Call whenever the person behind the page changes. `next` is the new /api/me summary, or null for logged out.
+function switchSession(next) {
+  me = next;
+  sessionGen++;
+  cache.clear();
+  bootedGen = -1;
+  resetChat();
+  refreshCorner();
+}
+
+// Re-read who's logged in. A 401 means the session is gone; any other failure keeps what we had.
+async function refreshMe() {
+  try { me = await fetchApi("/api/me", { probe: true }); }
+  catch (e) { if (e.status === 401 && me) switchSession(null); }
+  return me;
+}
+
+// The profile's data changed (an upload, a reset): cached answers are stale and the filters need rebuilding.
+async function dataChanged() {
+  cache.clear();
+  bootedGen = -1;
+  await refreshMe();
+  refreshCorner();
+}
+
+async function logout() {
+  try { await fetchApi("/api/auth/logout", { method: "POST", probe: true }); }
+  catch (e) { toast(e.message); return; }  // the server still has the session: say so rather than pretend
+  leaveSession("Logged out.");
+}
+
+// The session is over (logged out, deleted, or ended by the server): back to the landing page.
+function leaveSession(msg) {
+  switchSession(null);
+  history.pushState(null, "", "/");
+  showLanding();
+  toast(msg);
+}
+
+// Versions of this page before sessions kept a "profile key" in localStorage and sent it with every request.
+// Trade it for a session once, then remove it and everything else those versions stored, so no credential is
+// left where scripts can read it. If the server can't be reached right now, keep it and try on the next visit.
+const LEGACY_STORES = ["linernotes.key", "linernotes.account", "linernotes.demo", "linernotes.friend"];
+
+async function migrateLegacyKey() {
+  let key;
+  try { key = localStorage.getItem("linernotes.key"); } catch { return; }  // storage blocked: nothing saved
+  if (key) {
+    try {
+      await fetchApi("/api/auth/legacy", { method: "POST", probe: true, headers: { "Content-Type": "application/json" },
+                                           body: JSON.stringify({ key }) });
+    } catch (e) {
+      if (!e.status || e.status === 429 || e.status >= 500) return;
+      toast("Your saved login from an older version of Liner Notes isn't valid anymore. Please log in again.");
+    }
+  }
+  try { for (const k of LEGACY_STORES) localStorage.removeItem(k); } catch {}
 }
 
 // ---------- Upload / landing ----------
 
-// Used by the import page and "Add more data" on the You tab.
+// Used by the landing page, the import page and "Upload" on the You tab.
 async function upload(files, name) {
   const fd = new FormData();
   for (const f of files) fd.append("files", f);
@@ -78,7 +154,9 @@ async function upload(files, name) {
   const st = $("#upload-status"); if (st) st.textContent = "Reading your history…";
   try {
     const r = await api("/api/upload", { method: "POST", body: fd });
-    setKey(r.key);
+    // Without a login, a first upload starts a guest profile with its own session. Otherwise it merged into yours.
+    if (r.new_profile) switchSession(await fetchApi("/api/me", { probe: true }).catch(() => null));
+    else await dataChanged();
     toast(`Read ${fmt(r.plays_parsed)} plays and ${fmt(r.playlist_tracks)} playlist tracks.`);
     if (st) st.textContent = "";
     start();
@@ -86,22 +164,16 @@ async function upload(files, name) {
   } catch (e) { toast(e.message); if (st) st.textContent = e.message; return false; }
 }
 
-const DEMO_STORE = "linernotes.demo";
-
 function initLanding() {
-  // Logged out: Connect Spotify doubles as sign-up / log-in (no key sent, so the server makes or finds the account).
-  const spotifyLogin = async (ev) => {
-    const btn = ev.currentTarget; btn.disabled = true;
-    try { location.assign((await api("/api/spotify/start", { method: "POST" })).url); }
-    catch (e) { toast(e.message); btn.disabled = false; }
-  };
+  // Logged out, Connect Spotify doubles as sign-up and log-in: the server finds or makes the account.
+  const spotifyLogin = (ev) => connectSpotify(ev.currentTarget);
   $("#start-spotify").addEventListener("click", spotifyLogin);
   $("#auth-spotify").addEventListener("click", spotifyLogin);
-  // Logged out: upload as a guest. The profile key is kept in this browser; signing up later saves it to an account.
+  // Logged out: upload as a guest. The session holds the profile; signing up later saves it to an account.
   $("#start-upload").addEventListener("click", () => $("#guest-files").click());
   $("#guest-files").addEventListener("change", (ev) => {
     const files = [...ev.target.files]; ev.target.value = "";
-    if (files.length) upload(files).then((ok) => { if (ok && isGuest()) toast("You're in as a guest. Create an account to save your stats."); });
+    if (files.length) upload(files).then((ok) => { if (ok && me?.is_guest) toast("You're in as a guest. Create an account to save your stats."); });
   });
   // Account buttons: the landing corner, the demo's Sign up, and the logged-in corner.
   $("#login-btn").addEventListener("click", () => openAuth("login"));
@@ -110,7 +182,7 @@ function initLanding() {
   $("#open-notes-btn").addEventListener("click", () => start());
   // Guests get a chance to save their stats first. "Lose export" logs out and goes home; Esc or clicking outside just closes.
   const guestOut = $("#guest-out");
-  $("#logout-btn").addEventListener("click", () => (isGuest() ? guestOut.showModal() : logout()));
+  $("#logout-btn").addEventListener("click", () => (me?.is_guest ? guestOut.showModal() : logout()));
   $("#guest-out-x").addEventListener("click", () => { guestOut.close(); logout(); });
   $("#guest-out-signup").addEventListener("click", () => { guestOut.close(); openAuth("signup"); });
   guestOut.addEventListener("click", (e) => {
@@ -128,9 +200,22 @@ function showLanding() {
   refreshCorner();
 }
 
+// Coming back to the page from elsewhere: a password-reset link (/#reset=<token>), or Spotify's login
+// (/home?spotify=connected, /?spotify_error=<code>). The URL is cleaned at once, so a reset token doesn't linger
+// in the address bar or history, and a reload doesn't repeat the message.
+function readReturnParams() {
+  const q = new URLSearchParams(location.search);
+  resetToken = resetTokenFrom(location.hash, location.search);
+  const spotifyError = q.get("spotify_error"), spotifyOk = q.get("spotify") === "connected";
+  if (q.has("reset") || /reset=/.test(location.hash) || q.has("spotify") || spotifyError !== null) {
+    history.replaceState(null, "", location.pathname);
+  }
+  if (spotifyError !== null) toast(spotifyErrorMessage(spotifyError));
+  else if (spotifyOk) toast("Spotify connected. Here's your first look.");
+  if (resetToken) openAuth("reset");
+}
+
 // ---------- Accounts ----------
-// Logging in returns the profile key, which is what every other request already uses.
-const ACCOUNT_STORE = "linernotes.account";
 const AUTH_MODES = {
   signup: { title: "Create your account", submit: "Sign up", path: "/api/auth/signup", pw: "Password", ac: "new-password" },
   login: { title: "Log in", submit: "Log in", path: "/api/auth/login", pw: "Password", ac: "current-password" },
@@ -140,33 +225,31 @@ const AUTH_MODES = {
 let authMode = "signup";
 let resetToken = null;
 
-function accountEmail() { try { return localStorage.getItem(ACCOUNT_STORE); } catch { return null; } }
-function setAccount(email) { try { email ? localStorage.setItem(ACCOUNT_STORE, email) : localStorage.removeItem(ACCOUNT_STORE); } catch {} }
-
-// A guest uploaded without an account: they have a key but nothing to log back in with.
-const isGuest = () => !!key && !accountEmail();
+function whoText() {
+  if (me.is_demo) return "Exploring the demo";
+  if (me.is_guest) return "Browsing as a guest";
+  return me.email ? `Logged in as ${me.email}` : `Logged in with Spotify as ${me.name}`;
+}
 
 function refreshCorner() {
-  const signedIn = !!key;
+  const signedIn = !!me;
   $("#corner-account").hidden = !signedIn;
   $(".corner-auth:not(#corner-account)").hidden = signedIn;
   $("#home-public").hidden = signedIn;
   $("#home-import").hidden = !signedIn;
-  if (signedIn) $("#import-who").textContent = isGuest() ? "Browsing as a guest" : `Logged in as ${accountEmail()}`;
-  refreshSpotifyCard(signedIn);
+  if (signedIn) $("#import-who").textContent = whoText();
+  refreshSpotifyCard();
 }
 
 // Home card copy follows what's done: nothing yet = "first look"; history in = "unlock"; connected = a green check.
-async function refreshSpotifyCard(signedIn) {
-  let me = {};
-  if (signedIn) { try { me = await api("/api/me", { probe: true }); } catch {} }
-  const connected = !!(me.spotify || me.spotify_login), extended = !!me.extended;
+function refreshSpotifyCard() {
+  const connected = !!(me && (me.spotify || me.spotify_login)), extended = !!me?.extended;
   $("#sp-first-look").hidden = connected || extended;
   $("#sp-unlock").hidden = connected || !extended;
   $("#sp-done").hidden = !connected;
   $("#spotify-connect").hidden = connected;
   $(".quick-setup").classList.toggle("done", connected);
-  setDropLocked(signedIn && extended);
+  setDropLocked(!!me && extended);
 }
 
 function setDropLocked(on) {
@@ -181,22 +264,12 @@ function setDropLocked(on) {
 // Quick setup: connect Spotify. The server sends us to Spotify's login and back to /home.
 async function initSpotify() {
   const btn = $("#spotify-connect"), st = $("#spotify-status");
+  btn.addEventListener("click", () => { st.textContent = "Opening Spotify…"; connectSpotify(btn, (m) => (st.textContent = m)); });
   try {
     const sp = await api("/api/spotify/status");
     if (!sp.configured) { btn.disabled = true; st.textContent = "Spotify isn't set up on this server yet."; }
     else if (sp.fake) { btn.textContent = "Connect Spotify (sample data)"; st.textContent = "Test mode: uses made-up Spotify data, no login."; }
   } catch {}
-  btn.addEventListener("click", async () => {
-    btn.disabled = true; st.textContent = "Opening Spotify…";
-    try { location.assign((await api("/api/spotify/start", { method: "POST" })).url); }
-    catch (e) { st.textContent = e.message; btn.disabled = false; }
-  });
-  // Coming back from Spotify: /home?spotify=connected or /?spotify_error=...
-  const q = new URLSearchParams(location.search);
-  if (q.has("spotify") || q.has("spotify_error")) {
-    toast(q.get("spotify_error") || "Spotify connected. Here's your first look.");
-    history.replaceState(null, "", location.pathname);
-  }
 }
 
 // Import page drop zone (logged in only).
@@ -217,7 +290,7 @@ function initImport() {
     const b = ev.currentTarget; b.disabled = true;
     try {
       await api("/api/me/reset", { method: "POST" });
-      cache.clear(); refreshCorner();
+      await dataChanged();
       toast("History cleared. Upload your export again.");
     } catch (e) { toast(e.message); }
     b.disabled = false;
@@ -232,12 +305,14 @@ function initImport() {
 
 function setAuthMode(mode) {
   authMode = mode;
-  const m = AUTH_MODES[mode];
+  const m = AUTH_MODES[mode], pw = $("#auth-form").password;
   $("#auth-title").textContent = m.title;
   $("#auth-submit").textContent = m.submit;
   $("#auth-error").textContent = "";
   $("#auth-submit").disabled = false;
-  if (m.pw) { $("#pw-label").textContent = m.pw; $("#auth-form").password.autocomplete = m.ac; }
+  if (m.pw) { $("#pw-label").textContent = m.pw; pw.autocomplete = m.ac; }
+  // A new password has to meet the policy; logging in takes whatever the account was made with.
+  if (m.ac === "new-password") pw.minLength = MIN_PASSWORD; else pw.removeAttribute("minlength");
   document.querySelectorAll("#auth .pw-eye").forEach((b) => {
     b.previousElementSibling.type = "password"; b.setAttribute("aria-pressed", "false"); b.setAttribute("aria-label", "Show password");
   });
@@ -260,8 +335,8 @@ async function submitAuth(e) {
   e.preventDefault();
   const form = $("#auth-form");
   if (!form.reportValidity()) return;
-  const body = Object.fromEntries(new FormData(form));
-  if (authMode === "signup" || authMode === "reset") {
+  const mode = authMode, body = Object.fromEntries(new FormData(form));
+  if (mode === "signup" || mode === "reset") {
     if (body.password !== body.confirm) {
       $("#auth-error").textContent = "Passwords don't match.";
       form.confirm.focus();
@@ -269,26 +344,28 @@ async function submitAuth(e) {
     }
     delete body.confirm;
   }
-  if (authMode === "reset") body.token = resetToken;
+  if (mode === "reset") body.token = resetToken;
   $("#auth-submit").disabled = true; $("#auth-error").textContent = "";
   try {
-    const r = await api(AUTH_MODES[authMode].path, {
+    const r = await api(AUTH_MODES[mode].path, {
       method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
     });
-    if (authMode === "forgot") {
+    if (mode === "forgot") {
       $("#auth-form").hidden = true;
-      $("#auth-error").textContent = "";
-      $("#auth-title").textContent = "Check for your reset link";
-      $(".auth-links").insertAdjacentHTML("beforebegin", '<p class="auth-sent muted">If an account exists for that email, a reset link has been created. It works for one hour.</p>');
+      $("#auth-title").textContent = "Check your email";
+      $(".auth-links").insertAdjacentHTML("beforebegin", '<p class="auth-sent muted">If an account exists for that email, a link to choose a new password is on its way. It works for one hour.</p>');
       return;
     }
-    const savedGuest = authMode === "signup" && r.key === key;  // the server kept this guest's uploaded stats
-    setKey(r.key); setAccount(r.email);
-    if (authMode === "reset") history.replaceState(null, "", "/");
     $("#auth").close(); form.reset();
-    toast(authMode === "signup" ? `Welcome, ${r.name}!` : authMode === "reset" ? "Password updated." : `Welcome back, ${r.name}.`);
-    if (savedGuest) { $("#signup-btn").hidden = true; refreshCorner(); toast("Account created. Your stats are saved."); }
-    else navigate("/");  // logged-in home = import page
+    if (r.saved_guest) {  // signed up from a guest session: the same profile, now with a login
+      me = r; refreshCorner(); $("#signup-btn").hidden = true;
+      toast("Account created. Your stats are saved.");
+      return;
+    }
+    if (mode === "reset") resetToken = null;  // spent
+    switchSession(r);
+    toast(mode === "signup" ? `Welcome, ${r.name}!` : mode === "reset" ? "Password updated. You're logged in." : `Welcome back, ${r.name}.`);
+    navigate("/");  // logged-in home = import page
   } catch (err) {
     $("#auth-error").textContent = err.message;
     $("#auth-submit").disabled = false;
@@ -321,19 +398,26 @@ function initAuth() {
     setAuthMode(a.dataset.mode);
     $("#auth").querySelector("input:not([disabled])")?.focus();
   }));
-  // Reset links look like /?reset=<token>
-  resetToken = new URLSearchParams(location.search).get("reset");
-  if (resetToken) openAuth("reset");
-  // Keep the saved key across visits so links like /stats/top open straight into the app.
-  key = getKey();
-  refreshCorner();
 }
 
-function logout(msg) {
-  setKey(null); setAccount(null); cache.clear();
-  history.pushState(null, "", "/");
-  showLanding();
-  toast(typeof msg === "string" ? msg : "Logged out.");
+// Two-step buttons for things that can't be undone: the first click says what will happen, the second does it.
+// Left alone for a few seconds, the button goes back to normal.
+function twoStep(btn, armedLabel, action) {
+  if (!btn) return;
+  const label = btn.textContent, wasDanger = btn.classList.contains("danger");
+  let timer;
+  const disarm = () => { delete btn.dataset.armed; btn.textContent = label; btn.classList.toggle("danger", wasDanger); };
+  btn.addEventListener("click", async () => {
+    clearTimeout(timer);
+    if (btn.dataset.armed !== "1") {
+      btn.dataset.armed = "1"; btn.textContent = armedLabel; btn.classList.add("danger");
+      timer = setTimeout(disarm, 6000);
+      return;
+    }
+    btn.disabled = true;
+    try { await action(); }
+    catch (e) { toast(e.message); btn.disabled = false; disarm(); }
+  });
 }
 
 // ---------- Pages and URLs ----------
@@ -367,7 +451,7 @@ const pageUrl = (sec, page) => (sec.id === "home" ? "/home" : `/${sec.id}/${page
 
 // "/stats/top" -> { sec, page }. "/stats" opens the section's first page. Anything else is not an app page.
 function parseRoute(path) {
-  const [secId, pageId] = path.replace(/^\/+|\/+$/g, "").split("/");
+  const [secId, pageId] = String(path).replace(/^\/+|\/+$/g, "").split("/");
   const sec = SECTIONS.find((x) => x.id === secId);
   if (!sec) return null;
   const page = sec.pages.find((p) => p.id === pageId) || (!pageId || sec.id === "home" ? sec.pages[0] : null);
@@ -388,38 +472,34 @@ document.addEventListener("click", (e) => {
 });
 window.addEventListener("popstate", () => route());
 
-// Show whatever the URL says: the landing page for "/", otherwise an app page (if there's a profile to show).
+// Show whatever the URL says: the landing page for "/", otherwise an app page (if someone is logged in).
 async function route() {
   const r = parseRoute(location.pathname);
   if (!r) { showLanding(); return; }
-  if (!key) { history.replaceState(null, "", "/"); showLanding(); return; }
-  if (bootedKey !== key && !(await boot())) return;
+  if (!me) { history.replaceState(null, "", "/"); showLanding(); return; }
+  if (bootedGen !== sessionGen && !(await boot())) return;
   renderRoute(r);
 }
 
 // ---------- App shell ----------
-let bootedKey = null;
 let hasPlays = true;
 let quickMode = false;  // Spotify connected but no streaming history uploaded yet
 // Pages that work from the Spotify snapshot in quick mode; every other page shows as locked.
 const QUICK_PAGES = new Set(["home", "top", "decades", "you"]);
 const isLocked = (pageId) => quickMode && !QUICK_PAGES.has(pageId);
 
-// Load the profile once per key: header text and the filter options.
+// Set up the shell once per session (and after the data changes): header text and the filter options.
 async function boot() {
-  let me;
-  try { me = await api("/api/me", { probe: true }); } catch { setKey(null); history.replaceState(null, "", "/"); showLanding(); return false; }
-  let demoKey = null;
-  try { demoKey = localStorage.getItem(DEMO_STORE); } catch {}
-  const isDemo = !!demoKey && demoKey === key;
-  if (me.spotify_login && !accountEmail()) { setAccount(me.email || me.name || "Spotify"); refreshCorner(); }
-  $("#signup-btn").hidden = !isDemo && (!!me.email || me.spotify_login);
-  $("#signup-btn").textContent = isDemo ? "Sign up" : "Create an account to save";
-  $("#who").textContent = `The listening history of ${me.name}`;
+  const gen = sessionGen;
+  if (!(await refreshMe())) { history.replaceState(null, "", "/"); showLanding(); return false; }
   const ov = await api("/api/stats/overview");
+  if (gen !== sessionGen) return false;  // logged out or switched while this was loading
+  $("#signup-btn").hidden = !(me.is_demo || me.is_guest);
+  $("#signup-btn").textContent = me.is_demo ? "Sign up" : "Create an account to save";
+  $("#who").textContent = `The listening history of ${me.name}`;
   hasPlays = me.has_plays;
   quickMode = !hasPlays && me.spotify;
-  const opts = ['<option value="">Any</option>', ...ov.years.map((y) => `<option>${y}</option>`)].join("");
+  const opts = ['<option value="">Any</option>', ...ov.years.map((y) => `<option>${esc(y)}</option>`)].join("");
   $("#f-start").innerHTML = opts; $("#f-end").innerHTML = opts;
   $("#f-genre").innerHTML = '<option value="">All</option>' + ov.genres.map((g) => `<option>${esc(g)}</option>`).join("");
   // In quick mode a section whose pages are all locked is greyed out (still clickable, to explain why).
@@ -427,17 +507,17 @@ async function boot() {
     const locked = sec.pages.every((p) => isLocked(p.id));
     return `<a href="${pageUrl(sec, sec.pages[0])}" data-link data-sec="${sec.id}" class="${locked ? "locked" : ""}">${esc(sec.label)}${locked ? LOCK : ""}</a>`;
   }).join("");
-  bootedKey = key;
+  bootedGen = gen;
   return true;
 }
 
-// Enter the app (after the demo, an upload, logging in, or "My liner notes").
+// Enter the app (after an upload, logging in, or "My liner notes").
 async function start(path = "/home") {
-  bootedKey = null;  // the profile or its data may have changed
+  bootedGen = -1;  // the profile or its data may have changed
   history.pushState(null, "", path);
   await route();
   // A new account with no data yet goes straight to the upload step.
-  if (bootedKey && !hasPlays && !quickMode && path === "/home") navigate("/social/you", { replace: true });
+  if (bootedGen === sessionGen && !hasPlays && !quickMode && path === "/home") navigate("/social/you", { replace: true });
 }
 
 let renderSeq = 0;
@@ -569,30 +649,13 @@ const QUICK_VIEWS = {
         <p class="muted">Spotify ranks these but doesn't share play counts. ${LOCK} Counts and minutes unlock with your history.</p>
         <div class="grid two">
           <section><h2>Top songs</h2><ol class="quick-list">${t.tracks.map((x) =>
-            `<li><b>${esc(x.track)}</b><br><span class="muted">${esc(x.artist)}${x.year ? ` · ${x.year}` : ""}</span></li>`).join("") || "<li>None yet</li>"}</ol></section>
+            `<li><b>${esc(x.track)}</b><br><span class="muted">${esc(x.artist)}${x.year ? ` · ${esc(x.year)}` : ""}</span></li>`).join("") || "<li>None yet</li>"}</ol></section>
           <section><h2>Top artists</h2><ol class="quick-list">${t.artists.map((a) =>
             `<li><b>${esc(a.artist)}</b><br>${a.genres.map((g) => `<span class="badge">${esc(g)}</span>`).join(" ")}</li>`).join("") || "<li>None yet</li>"}</ol></section>
         </div>`;
       v.querySelectorAll("[data-range]").forEach((b) => b.addEventListener("click", () => { range = b.dataset.range; draw(); }));
     };
     draw();
-  },
-
-  async repeats(v) {
-    const r = await stat("repeats");
-    const day = (d) => new Date(d + "T00:00:00").toLocaleDateString(undefined, { month: "long", day: "numeric", year: "numeric" });
-    const span = (x) => x.start === x.end ? `on ${day(x.start)}`
-      : `from ${day(x.start)} to ${day(x.end)}`;
-    v.innerHTML = `<p class="kicker">Repeats</p><h2>Songs you couldn't stop playing</h2>
-      <p class="muted">Stretches where one song kept coming back, with each play within two days of the last. Biggest first.</p>
-      ${r.length ? `<div class="grid">${r.map((x) => `<article class="ghost">
-        <p class="gone">${fmt(x.plays)} plays in ${fmt(x.days)} day${x.days > 1 ? "s" : ""}</p>
-        <div class="artist-head">${avatar(x.artist)}<h3>${esc(x.artist)} – ${esc(x.track)} phase</h3></div>
-        <p>You played <b>${esc(x.track)}</b> ${fmt(x.plays)} times ${span(x)}.</p>
-        ${x.days > 1 ? `<p class="sub">Peak: ${fmt(x.peak_day_plays)} plays on ${day(x.peak_day)} · played on ${fmt(x.active_days)} of those ${fmt(x.days)} days</p>` : ""}
-      </article>`).join("")}</div>`
-        : empty("No repeat phases in this range. You keep it varied.")}`;
-    fillAvatars(v);
   },
 
   async decades(v) {
@@ -686,12 +749,12 @@ const VIEWS = {
         <div class="stat"><b>${fmt(ov.plays)}</b><span>plays</span></div>
         <div class="stat"><b>${fmt(ov.artists)}</b><span>artists</span></div>
         <div class="stat"><b>${fmt(ov.tracks)}</b><span>songs</span></div>
-        <div class="stat"><b>${ov.first.slice(0, 4)}–${ov.last.slice(2, 4)}</b><span>span</span></div>
+        <div class="stat"><b>${esc(String(ov.first).slice(0, 4))}–${esc(String(ov.last).slice(2, 4))}</b><span>span</span></div>
       </div>
       <div class="home-cards">
         ${["artist", "song", "ghost", "next", "mixtape", "clock"].map((id) => `<a class="home-card" data-link data-card="${id}"></a>`).join("")}
       </div>`;
-    const topYear = api(`/api/stats/top?start=${year}&end=${year}`);
+    const topYear = api(`/api/stats/top?${new URLSearchParams({ start: year, end: year })}`);
     homeCard(v, "artist", { kicker: `Top artist of ${year}`, href: "/stats/top" }, async () => {
       const a = (await topYear).artists[0];
       return a ? { title: a.artist, artist: a.artist, sub: `${fmt(a.minutes)} minutes · ${fmt(a.plays)} plays`, cta: "See your top artists" }
@@ -736,7 +799,7 @@ const VIEWS = {
         </tbody></table></div></section>
         <section><h2>Top artists</h2><div class="table-wrap"><table><thead><tr><th></th><th>Artist</th><th class="num">${by}</th></tr></thead><tbody>
           ${d.artists.slice(0, 30).map((a, i) => `<tr><td class="rank">${i + 1}</td><td>${esc(a.artist)}
-            <div class="sub">since ${a.since} ${a.genres.map((g) => `<span class="badge">${esc(g)}</span>`).join(" ")}</div>
+            <div class="sub">since ${esc(a.since)} ${a.genres.map((g) => `<span class="badge">${esc(g)}</span>`).join(" ")}</div>
             <div class="bar"><i style="width:${(100 * a[by]) / ma}%"></i></div></td><td class="num">${fmt(a[by])}</td></tr>`).join("")}
         </tbody></table></div></section>
       </div>`;
@@ -770,10 +833,27 @@ const VIEWS = {
       <p class="muted">Artists you played a lot who've barely come up in your last 6 months.</p>
       <div class="toolbar"><button class="btn primary" id="ghost-pl">Build a playlist of your ghosts</button></div>
       ${g.length ? `<div class="grid">${g.map((x) => `<article class="ghost"><p class="gone">${x.recent_plays ? `only ${fmt(x.recent_plays)} play${x.recent_plays > 1 ? "s" : ""} in 6 months` : `gone ${fmt(x.days_gone)} days`}</p>
-        <div class="artist-head">${avatar(x.artist)}<h3>${esc(x.artist)}</h3></div><p class="sub">${fmt(x.plays)} plays · peaked ${x.peak_month} (${x.peak_plays} plays)<br>last played ${x.last_played}</p></article>`).join("")}</div>`
+        <div class="artist-head">${avatar(x.artist)}<h3>${esc(x.artist)}</h3></div><p class="sub">${fmt(x.plays)} plays · peaked ${esc(x.peak_month)} (${fmt(x.peak_plays)} plays)<br>last played ${esc(x.last_played)}</p></article>`).join("")}</div>`
         : empty("No ghosts. You're loyal.")}`;
     fillAvatars(v);
     $("#ghost-pl").addEventListener("click", async () => exportTracks(await api("/api/actions/ghost-playlist"), "ghosts-playlist.txt"));
+  },
+
+  async repeats(v) {
+    const r = await stat("repeats");
+    const day = (d) => new Date(d + "T00:00:00").toLocaleDateString(undefined, { month: "long", day: "numeric", year: "numeric" });
+    const span = (x) => x.start === x.end ? `on ${day(x.start)}`
+      : `from ${day(x.start)} to ${day(x.end)}`;
+    v.innerHTML = `<p class="kicker">Repeats</p><h2>Songs you couldn't stop playing</h2>
+      <p class="muted">Stretches where one song kept coming back, with each play within two days of the last. Biggest first.</p>
+      ${r.length ? `<div class="grid">${r.map((x) => `<article class="ghost">
+        <p class="gone">${fmt(x.plays)} plays in ${fmt(x.days)} day${x.days > 1 ? "s" : ""}</p>
+        <div class="artist-head">${avatar(x.artist)}<h3>${esc(x.artist)} – ${esc(x.track)} phase</h3></div>
+        <p>You played <b>${esc(x.track)}</b> ${fmt(x.plays)} times ${span(x)}.</p>
+        ${x.days > 1 ? `<p class="sub">Peak: ${fmt(x.peak_day_plays)} plays on ${day(x.peak_day)} · played on ${fmt(x.active_days)} of those ${fmt(x.days)} days</p>` : ""}
+      </article>`).join("")}</div>`
+        : empty("No repeat phases in this range. You keep it varied.")}`;
+    fillAvatars(v);
   },
 
   async decades(v) {
@@ -802,7 +882,7 @@ const VIEWS = {
     let cells = '<div class="lbl"></div>' + Array.from({ length: 24 }, (_, h) => `<div class="hr">${h % 3 ? "" : h}</div>`).join("");
     grid.forEach((row, d) => {
       cells += `<div class="lbl">${days[d]}</div>` + row.map((n, h) =>
-        `<div title="${days[d]} ${h}:00 · ${n} plays" style="background:color-mix(in srgb, ${accent} ${Math.round((100 * n) / max)}%, var(--paper-2))"></div>`).join("");
+        `<div title="${days[d]} ${h}:00 · ${fmt(n)} plays" style="background:color-mix(in srgb, ${accent} ${Math.round((100 * n) / max)}%, var(--paper-2))"></div>`).join("");
     });
     const busiest = grid.flatMap((r, d) => r.map((n, h) => [n, d, h])).sort((a, b) => b[0] - a[0])[0];
     v.innerHTML = `<h2>Your listening clock</h2><p class="muted">Peak: ${days[busiest[1]]}s around ${busiest[2]}:00.</p><div class="clock">${cells}</div>`;
@@ -816,12 +896,12 @@ const VIEWS = {
         <p class="muted">Skipped at least half the time. The ones still sitting in your playlists come first.${""}</p>
         <div class="toolbar"><button class="btn primary" id="skip-exp">Export the skipped playlist songs</button></div>
         ${sk.length ? `<div class="table-wrap"><table><thead><tr><th>Song</th><th class="num">skipped</th><th class="num">rate</th></tr></thead><tbody>
-          ${sk.map((t) => row(t, `<td class="num">${t.skips}/${t.attempts}</td><td class="num">${Math.round(t.skip_rate * 100)}%</td>`)).join("")}
+          ${sk.map((t) => row(t, `<td class="num">${fmt(t.skips)}/${fmt(t.attempts)}</td><td class="num">${Math.round(t.skip_rate * 100)}%</td>`)).join("")}
         </tbody></table></div>` : empty("No chronic skips.")}</section>
       <div class="grid" style="grid-template-columns: repeat(auto-fit, minmax(min(100%, 420px), 1fr))">
         <section><p class="kicker">Count vs. love</p><h2>Loved, barely played</h2>
           <p class="muted">Always finished, never skipped, only a few plays. Maybe they deserve more.</p>
-          ${lv.loved_rarely.length ? `<table><tbody>${lv.loved_rarely.map((t) => row(t, `<td class="num">${t.plays}×</td>`)).join("")}</tbody></table>` : empty("Nothing here yet.")}
+          ${lv.loved_rarely.length ? `<table><tbody>${lv.loved_rarely.map((t) => row(t, `<td class="num">${fmt(t.plays)}×</td>`)).join("")}</tbody></table>` : empty("Nothing here yet.")}
           ${lv.loved_rarely.length ? '<div class="toolbar"><button class="btn" id="love-exp">Make these a playlist</button></div>' : ""}</section>
         <section><p class="kicker">Count vs. love</p><h2>Played a lot, not loved</h2>
           <p class="muted">High play count, high skip rate. Probably shuffle filler.</p>
@@ -839,7 +919,7 @@ const VIEWS = {
         <select id="dw-days">${[90, 180, 365, 730].map((n) => `<option ${n === days ? "selected" : ""} value="${n}">${n} days</option>`).join("")}</select>.
         Export a list, then in Spotify desktop select those songs and remove them.</p>
       ${d.length ? d.map((pl, i) => `<section class="section"><div class="toolbar"><h3 style="margin:0">${esc(pl.playlist)}</h3>
-          <span class="badge hot">${pl.dead.length} of ${pl.size} unplayed</span>
+          <span class="badge hot">${fmt(pl.dead.length)} of ${fmt(pl.size)} unplayed</span>
           <button class="btn small" data-i="${i}">Export list</button></div>
           <table><tbody>${pl.dead.map((t) => `<tr><td>${esc(t.track)}<div class="sub">${esc(t.artist)}</div></td></tr>`).join("")}</tbody></table></section>`).join("")
         : empty("No dead weight. Every playlist song has been played recently. (Did you upload Playlist1.json?)")}`;
@@ -909,7 +989,7 @@ const VIEWS = {
           : "Ranked by similarity."}</p>
         ${r.items.length ? `<div class="grid">${r.items.map((c) => `<article class="ghost"><div class="artist-head">${avatar(c.artist)}<h3>${esc(c.artist)}</h3></div>
           <p>${esc(c.why)}</p>${c.tracks?.length ? `<p class="sub">Start with: ${c.tracks.map(esc).join(" · ")}</p>` : ""}
-          <p><a href="https://open.spotify.com/search/${encodeURIComponent(c.artist)}" target="_blank" rel="noopener">Open in Spotify ↗</a></p></article>`).join("")}</div>`
+          <p><a href="https://open.spotify.com/search/${encodeURIComponent(c.artist)}" target="_blank" rel="noopener noreferrer">Open in Spotify ↗</a></p></article>`).join("")}</div>`
           : empty(st.seeds.length || st.genre ? "No new artists found for that. Similar-artist data may not be looked up yet for those artists, or LASTFM_API_KEY isn't set."
             : "No recommendations yet. Similar-artist data is still being looked up, or LASTFM_API_KEY isn't set.")}`;
       fillAvatars(out);
@@ -923,20 +1003,29 @@ const VIEWS = {
   },
 
   async compare(v) {
+    const st = VIEWS.compare;
     v.innerHTML = `<p class="kicker">Friend comparison</p><h2>Taste compatibility</h2>
-      <p class="muted">Ask a friend to upload their export, then paste their profile key (from their "You" tab).</p>
-      <form class="inline" id="cmp-form" style="max-width:560px"><input id="cmp-key" placeholder="Friend's profile key" required value="${esc((() => { try { return localStorage.getItem("linernotes.friend") || ""; } catch { return ""; } })())}"><button class="btn primary">Compare</button></form>
+      <p class="muted">Ask a friend for their share code (it's on their You page) and paste it here.
+        Yours is on <a href="/social/you" data-link>your You page</a>.</p>
+      <form class="inline" id="cmp-form" style="max-width:560px"><input id="cmp-code" placeholder="Friend's share code" required
+        maxlength="64" autocomplete="off" spellcheck="false" aria-label="Friend's share code" value="${esc(st.code || "")}">
+        <button class="btn primary">Compare</button></form>
       <div id="cmp-out" style="margin-top:24px"></div>`;
     $("#cmp-form").addEventListener("submit", async (e) => {
       e.preventDefault();
-      const out = $("#cmp-out");
+      const out = $("#cmp-out"), code = $("#cmp-code").value.trim();
+      st.code = code;  // kept for this visit only, never stored
+      if (!/^[A-Za-z0-9_-]{16,64}$/.test(code)) {
+        out.innerHTML = empty("That doesn't look like a share code. It's 16 to 64 letters, digits, - and _.");
+        return;
+      }
       try {
-        const c = await api(`/api/compare?friend_key=${encodeURIComponent($("#cmp-key").value.trim())}`);
-        out.innerHTML = `<div class="compat">${c.compatibility}%</div><p>compatible: <b>${esc(c.a)}</b> &amp; <b>${esc(c.b)}</b> share ${c.shared_count} artists
-          (${c.only_a} only ${esc(c.a)}, ${c.only_b} only ${esc(c.b)}).</p>
+        const c = await api(`/api/compare?${new URLSearchParams({ code })}`);
+        out.innerHTML = `<div class="compat">${fmt(c.compatibility)}%</div><p>compatible: <b>${esc(c.a)}</b> &amp; <b>${esc(c.b)}</b> share ${fmt(c.shared_count)} artists
+          (${fmt(c.only_a)} only ${esc(c.a)}, ${fmt(c.only_b)} only ${esc(c.b)}).</p>
           <div class="grid" style="grid-template-columns: repeat(auto-fit, minmax(min(100%, 380px), 1fr))">
           <section><h3>Shared artists</h3><table><thead><tr><th>Artist</th><th class="num">${esc(c.a)}</th><th class="num">${esc(c.b)}</th></tr></thead><tbody>
-            ${c.shared.map((s) => `<tr><td>${esc(s.artist)}</td><td class="num">${s.a_share}%</td><td class="num">${s.b_share}%</td></tr>`).join("")}</tbody></table></section>
+            ${c.shared.map((s) => `<tr><td>${esc(s.artist)}</td><td class="num">${fmt(s.a_share)}%</td><td class="num">${fmt(s.b_share)}%</td></tr>`).join("")}</tbody></table></section>
           <section><h3>Who got who into what</h3><table><tbody>
             ${c.intros.map((i) => `<tr><td><b>${esc(i.first_by === "a" ? c.a : c.b)}</b> found <b>${esc(i.artist)}</b> first</td><td class="num">${fmt(i.days_ahead)} days ahead</td></tr>`).join("") || "<tr><td>You found everything together.</td></tr>"}
           </tbody></table>
@@ -950,21 +1039,26 @@ const VIEWS = {
     const draw = (tags) => {
       $("#local-list").innerHTML = tags.length ? `<table><thead><tr><th>Artist</th><th>City</th><th class="num">your plays</th><th></th></tr></thead><tbody>
         ${tags.map((t) => `<tr><td>${esc(t.artist)}</td><td>${esc(t.city)}</td><td class="num">${fmt(t.plays)}</td>
-        <td class="num"><button class="btn small" data-del="${t.id}">remove</button></td></tr>`).join("")}</tbody></table>` : empty("Tag the local artists you listen to and build your own scene map.");
-      v.querySelectorAll("[data-del]").forEach((b) => b.addEventListener("click", async () =>
-        draw(await api(`/api/local/${b.dataset.del}`, { method: "DELETE" }))));
+        <td class="num"><button class="btn small" data-del="${esc(t.id)}">remove</button></td></tr>`).join("")}</tbody></table>` : empty("Tag the local artists you listen to and build your own scene map.");
+      v.querySelectorAll("[data-del]").forEach((b) => b.addEventListener("click", async () => {
+        try { draw(await api(`/api/local/${encodeURIComponent(b.dataset.del)}`, { method: "DELETE" })); }
+        catch (err) { toast(err.message); }
+      }));
     };
     const artists = (await stat("top", "&by=plays")).artists;
     v.innerHTML = `<p class="kicker">Local scene</p><h2>Your local scene</h2><p class="muted">Tag artists from your area. Local music is more personal than any algorithm.</p>
-      <form class="toolbar" id="local-form"><input id="la" list="artist-list" placeholder="Artist" required>
+      <form class="toolbar" id="local-form"><input id="la" list="artist-list" placeholder="Artist" maxlength="300" required>
         <datalist id="artist-list">${artists.map((a) => `<option value="${esc(a.artist)}">`).join("")}</datalist>
-        <input id="lc" placeholder="City (e.g. Athens, OH)" required><button class="btn primary">Tag as local</button></form>
+        <input id="lc" placeholder="City (e.g. Athens, OH)" maxlength="120" required><button class="btn primary">Tag as local</button></form>
       <div id="local-list"></div>`;
     $("#local-form").addEventListener("submit", async (e) => {
       e.preventDefault();
-      draw(await api("/api/local", { method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ artist: $("#la").value, city: $("#lc").value }) }));
-      e.target.reset();
+      const form = e.currentTarget;
+      try {
+        draw(await api("/api/local", { method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ artist: $("#la").value, city: $("#lc").value }) }));
+        form.reset();
+      } catch (err) { toast(err.message); }
     });
     draw(await api("/api/local"));
   },
@@ -1006,9 +1100,12 @@ const VIEWS = {
           `<li><b>${esc(f.track)}</b> · ${esc(f.artist)} <span class="muted">(if you miss ${esc(f.because)})</span></li>`).join("")}</ul>` : ""}`;
       $("#mx-copy").addEventListener("click", () => exportTracks(tape.tracks, "rediscovery-mixtape.txt"));
       $("#mx-save").addEventListener("click", async () => {
-        const { slug } = await api("/api/mixtape", { method: "POST", headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ title: tape.title, tracks: tape.tracks }) });
-        const link = `${location.origin}/?mixtape=${slug}`;
+        let slug;
+        try {
+          ({ slug } = await api("/api/mixtape", { method: "POST", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ title: tape.title, tracks: tape.tracks }) }));
+        } catch (err) { toast(err.message); return; }
+        const link = `${location.origin}/?mixtape=${encodeURIComponent(slug)}`;
         try { await navigator.clipboard.writeText(link); toast("Saved! Share link copied."); } catch { toast(`Saved: ${link}`); }
         drawSaved();
       });
@@ -1016,10 +1113,11 @@ const VIEWS = {
     const drawSaved = async () => {
       const list = await api("/api/mixtapes");
       $("#mx-saved").innerHTML = list.length ? `<h3>Your saved tapes</h3><ul class="plain">${list.map((m) =>
-        `<li><a href="/?mixtape=${esc(m.slug)}" target="_blank">${esc(m.title)}</a> <span class="muted">${m.count} tracks · ${m.created}</span>
+        `<li><a href="/?mixtape=${esc(encodeURIComponent(m.slug))}" target="_blank" rel="noopener">${esc(m.title)}</a> <span class="muted">${fmt(m.count)} tracks · ${esc(m.created)}</span>
          <button class="btn small" data-del="${esc(m.slug)}">delete</button></li>`).join("")}</ul>` : "";
       v.querySelectorAll("#mx-saved [data-del]").forEach((b) => b.addEventListener("click", async () => {
-        await api(`/api/mixtape/${b.dataset.del}`, { method: "DELETE" }); drawSaved(); }));
+        try { await api(`/api/mixtape/${encodeURIComponent(b.dataset.del)}`, { method: "DELETE" }); drawSaved(); }
+        catch (err) { toast(err.message); } }));
     };
     $("#mx-len").addEventListener("input", () => ($("#mx-len-v").textContent = $("#mx-len").value));
     $("#mx-gone").addEventListener("input", () => ($("#mx-gone-v").textContent = $("#mx-gone").value));
@@ -1028,44 +1126,95 @@ const VIEWS = {
   },
 
   async you(v) {
-    const me = await api("/api/me");
-    const connected = me.spotify || me.spotify_login;
-    v.innerHTML = `<h2>${esc(me.name)}</h2>
-      ${me.email ? `<p class="muted">Logged in as ${esc(me.email)}</p>` : ""}
-      <section class="section"><h3>Your profile key</h3><p class="muted">This is your login. Keep it to come back, share it with a friend to compare, or use it to add more data.</p>
-        <div class="keybox">${esc(key)}</div></section>
-      <section class="section ${connected ? "card done" : ""}"><h3>${connected ? '<span class="check">✓</span> Spotify connected' : "Spotify"}</h3>
+    const p = await api("/api/me");
+    const connected = p.spotify || p.spotify_login;
+    const who = p.is_demo ? "This is the shared demo, so it's read-only. Sign up to make your own."
+      : p.email ? `Logged in as ${esc(p.email)}`
+      : p.spotify_login ? "Logged in with Spotify."
+      : "Browsing as a guest. Create an account to keep this history.";
+    const shareCode = `<section class="section"><h3>Your share code</h3>
+        <p class="muted">A friend pastes this on their Compare page to see how your tastes match: the artists you share,
+          who found each one first, and your top genres. It shows nothing else and can't change anything.</p>
+        <div class="share-row"><div class="keybox">${esc(p.share_code)}</div>
+          <button class="btn small" id="share-copy" type="button">Copy</button>
+          ${p.is_demo ? "" : '<button class="btn small ghost" id="share-new" type="button">Make a new code</button>'}</div></section>`;
+    const spotify = `<section class="section ${connected ? "card done" : ""}"><h3>${connected ? '<span class="check">✓</span> Spotify connected' : "Spotify"}</h3>
         ${connected ? `<p class="muted">Your top songs, artists and playlists are in.</p>`
-          : me.extended ? `<p class="muted">Connect Spotify to unlock:</p><ul class="unlock-list"><li>Save your ghosts and mixtapes as real Spotify playlists</li>
+          : p.extended ? `<p class="muted">Connect Spotify to unlock:</p><ul class="unlock-list"><li>Save your ghosts and mixtapes as real Spotify playlists</li>
               <li>Play songs right inside Liner Notes</li><li>Keep your stats current with your recent plays</li></ul>
-              <button class="btn primary spotify-btn" id="you-spotify">Connect Spotify</button>`
+              <button class="btn primary spotify-btn" id="you-spotify" type="button">Connect Spotify</button>`
           : `<p class="muted">Connect Spotify for a first look at your top songs, artists, genres and decades.</p>
-              <button class="btn primary spotify-btn" id="you-spotify">Connect Spotify</button>`}</section>
-      <section class="section ${me.extended ? "card done" : ""}"><h3>${me.extended ? '<span class="check">✓</span> Extended history uploaded' : "Spotify export"}</h3>
-        ${me.extended ? `<p class="muted">Skips are exact. Uploading it again isn't needed.</p>
-            <div class="status-row"><button class="btn small" id="you-reset">Reset and upload again</button></div>`
-          : `<p class="muted">${me.has_plays ? "Only basic history so far, so skips are estimated (plays under 30s). Upload your extended history when it arrives." : "Upload your Spotify export to unlock history-based stats."}
+              <button class="btn primary spotify-btn" id="you-spotify" type="button">Connect Spotify</button>`}</section>`;
+    const exportSection = `<section class="section ${p.extended ? "card done" : ""}"><h3>${p.extended ? '<span class="check">✓</span> Extended history uploaded' : "Spotify export"}</h3>
+        ${p.extended ? `<p class="muted">Skips are exact. Uploading it again isn't needed.</p>
+            <div class="status-row"><button class="btn small" id="you-reset" type="button">Reset and upload again</button></div>`
+          : `<p class="muted">${p.has_plays ? "Only basic history so far, so skips are estimated (plays under 30s). Upload your extended history when it arrives." : "Upload your Spotify export to unlock history-based stats."}
               Duplicates are merged automatically.</p>
-            <input type="file" id="more" multiple accept=".zip,.json"> <button class="btn" id="more-btn">Upload</button>`}</section>
-      <section class="section"><h3>Privacy</h3><p class="muted">Raw files were never stored. This deletes every play, playlist and tag tied to this key.</p>
-        <button class="btn danger" id="del">Delete everything</button> <button class="btn ghost" id="out">Log out</button></section>`;
-    $("#more-btn")?.addEventListener("click", () => { const f = $("#more").files; if (f.length) upload(f, me.name); });
-    $("#you-spotify")?.addEventListener("click", async (e) => {
-      const b = e.currentTarget; b.disabled = true;
-      try { location.assign((await api("/api/spotify/start", { method: "POST" })).url); }
-      catch (err) { toast(err.message); b.disabled = false; }
+            <input type="file" id="more" multiple accept=".zip,.json"> <button class="btn" id="more-btn" type="button">Upload</button>`}</section>`;
+    const demo = `<section class="section"><h3>Make it yours</h3>
+        <p class="muted">Sign up, then upload your own Spotify export or connect Spotify.</p>
+        <button class="btn primary" id="you-signup" type="button">Sign up</button></section>`;
+    // Accounts with a password can change it. The hidden username field tells password managers which login it is.
+    const password = p.email ? `<section class="section"><h3>Password</h3>
+        <form class="account-form" id="pw-form">
+          <input name="username" type="email" autocomplete="username" value="${esc(p.email)}" hidden readonly>
+          <label class="field">Current password<input name="current_password" type="password" autocomplete="current-password" maxlength="256" required></label>
+          <label class="field">New password<input name="new_password" type="password" autocomplete="new-password" minlength="${MIN_PASSWORD}" maxlength="256" required></label>
+          <label class="field">Confirm new password<input name="confirm" type="password" autocomplete="new-password" maxlength="256" required></label>
+          <p class="auth-error" id="pw-error" role="alert"></p>
+          <div class="status-row"><button class="btn primary" type="submit">Change password</button>
+            <span class="muted">At least ${MIN_PASSWORD} characters. Your other devices get logged out.</span></div>
+        </form></section>` : "";
+    const data = `<section class="section"><h3>Your data</h3>
+        <p class="muted">Export files are read, then thrown away: only the plays and playlists in them are kept.
+          Download everything stored about you, or delete all of it for good.</p>
+        <div class="status-row"><a class="btn" href="/api/me/export" download>Download my data</a>
+          ${p.is_demo ? "" : '<button class="btn danger" id="del" type="button">Delete everything</button>'}
+          ${p.is_demo || p.is_guest ? "" : '<button class="btn ghost" id="out-all" type="button">Log out everywhere</button>'}
+          <button class="btn ghost" id="out" type="button">Log out</button></div></section>`;
+    v.innerHTML = `<h2>${esc(p.name)}</h2><p class="muted">${who}</p>${shareCode}
+      ${p.is_demo ? demo : spotify + exportSection}${password}${data}`;
+
+    $("#share-copy").addEventListener("click", async () => {
+      try { await navigator.clipboard.writeText(p.share_code); toast("Share code copied."); }
+      catch { toast("Couldn't copy it. Select the code and copy it yourself."); }
     });
-    $("#you-reset")?.addEventListener("click", async (e) => {
-      const b = e.currentTarget;
-      if (b.dataset.armed !== "1") { b.dataset.armed = "1"; b.textContent = "Click again to clear your history"; b.classList.add("danger"); return; }
-      b.disabled = true;
-      try { await api("/api/me/reset", { method: "POST" }); cache.clear(); toast("History cleared. Upload your export again."); rerender(); }
-      catch (err) { toast(err.message); b.disabled = false; }
+    twoStep($("#share-new"), "Click again: the old code stops working", async () => {
+      await api("/api/me/share-code", { method: "POST" });
+      toast("New share code made. The old one no longer works.");
+      rerender();
+    });
+    $("#you-signup")?.addEventListener("click", () => openAuth("signup"));
+    $("#you-spotify")?.addEventListener("click", (e) => connectSpotify(e.currentTarget));
+    $("#more-btn")?.addEventListener("click", () => { const f = $("#more").files; if (f.length) upload(f, p.name); });
+    twoStep($("#you-reset"), "Click again to clear your history", async () => {
+      await api("/api/me/reset", { method: "POST" });
+      await dataChanged();
+      toast("History cleared. Upload your export again.");
+      rerender();
+    });
+    $("#pw-form")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const f = e.currentTarget, err = $("#pw-error", f), btn = f.querySelector("button[type=submit]");
+      if (!f.reportValidity()) return;
+      if (f.new_password.value !== f.confirm.value) { err.textContent = "The new passwords don't match."; f.confirm.focus(); return; }
+      btn.disabled = true; err.textContent = "";
+      try {
+        await api("/api/auth/password", { method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ current_password: f.current_password.value, new_password: f.new_password.value }) });
+        f.reset();
+        toast("Password changed. Your other devices were logged out.");
+      } catch (problem) { err.textContent = problem.message; }
+      btn.disabled = false;
+    });
+    twoStep($("#out-all"), "Click again to log out every device", async () => {
+      await api("/api/auth/logout-all", { method: "POST" });
+      leaveSession("Logged out everywhere.");
     });
     $("#out").addEventListener("click", () => $("#logout-btn").click());  // same guest "save your data" check
-    $("#del").addEventListener("click", async () => {
-      if (!confirm("Delete all of your data permanently?")) return;
-      await api("/api/me", { method: "DELETE" }); setKey(null); setAccount(null); location.reload();
+    twoStep($("#del"), "Click again to delete everything for good", async () => {
+      await api("/api/me", { method: "DELETE" });
+      leaveSession("Everything was deleted.");
     });
   },
 };
@@ -1082,24 +1231,11 @@ async function showShared(slug) {
   const v = $("#shared"); v.hidden = false;
   try {
     const m = await api(`/api/mixtape/${encodeURIComponent(slug)}`);
-    v.innerHTML = `<p class="kicker">A mixtape from ${esc(m.by)} · ${m.created}</p>${cassette(m.title, m.tracks, "")}
+    v.innerHTML = `<p class="kicker">A mixtape from ${esc(m.by)} · ${esc(m.created)}</p>${cassette(m.title, m.tracks, "")}
       <div class="toolbar"><button class="btn primary" id="sh-copy">Copy to Spotify</button>
       <a class="btn ghost" href="/">Make your own</a></div>`;
     $("#sh-copy").addEventListener("click", () => exportTracks(m.tracks, "mixtape.txt"));
   } catch (e) { v.innerHTML = empty(esc(e.message)) + '<a class="btn ghost" href="/">Liner Notes</a>'; }
-}
-
-// Back from "Connect Spotify" while logged out: trade the one-time code for this account's key.
-async function claimSpotifyLogin() {
-  const q = new URLSearchParams(location.search), code = q.get("spotify_login");
-  if (!code) return;
-  q.delete("spotify_login");
-  history.replaceState(null, "", location.pathname + (q.size ? `?${q}` : ""));
-  try {
-    const r = await api("/api/spotify/login", { method: "POST", headers: { "Content-Type": "application/json" },
-                                                 body: JSON.stringify({ code }) });
-    setKey(r.key); setAccount(r.name || "Spotify");
-  } catch (e) { toast(e.message); }
 }
 
 // ---------- Chat with your data ----------
@@ -1107,36 +1243,17 @@ async function claimSpotifyLogin() {
 // It is cleared whenever the account changes (log in, log out, guest, delete), so no one sees another account's chat.
 const chatHistory = [];
 let chatGen = 0, resetChat = () => {};
+const MAX_CHAT_MESSAGES = 40;  // the most the server takes per question (it reads the latest few)
 
-// Small, safe Markdown: everything is escaped first, then bold / code / lists / tables / paragraphs.
-function md(src) {
-  const inline = (s) => esc(s).replace(/\*\*(.+?)\*\*/g, "<b>$1</b>").replace(/`([^`]+)`/g, "<code>$1</code>")
-    .replace(/(^|[^*])\*([^*\n]+)\*/g, "$1<i>$2</i>");
-  const out = [], lines = String(src).replace(/\r/g, "").split("\n");
-  for (let i = 0; i < lines.length;) {
-    const l = lines[i];
-    if (/^\s*\|.*\|\s*$/.test(l)) {  // table
-      const rows = [];
-      while (i < lines.length && /^\s*\|.*\|\s*$/.test(lines[i])) rows.push(lines[i++]);
-      const cells = (r) => r.trim().replace(/^\||\|$/g, "").split("|").map((c) => c.trim());
-      const body = rows.filter((r) => !/^\s*\|[\s:|-]+\|\s*$/.test(r));
-      const [head, ...rest] = body;
-      out.push(`<table><thead><tr>${cells(head).map((c) => `<th>${inline(c)}</th>`).join("")}</tr></thead><tbody>${
-        rest.map((r) => `<tr>${cells(r).map((c) => `<td>${inline(c)}</td>`).join("")}</tr>`).join("")}</tbody></table>`);
-    } else if (/^\s*([-*]|\d+\.)\s+/.test(l)) {  // list
-      const ordered = /^\s*\d+\./.test(l), items = [];
-      while (i < lines.length && /^\s*([-*]|\d+\.)\s+/.test(lines[i])) items.push(lines[i++].replace(/^\s*([-*]|\d+\.)\s+/, ""));
-      const tag = ordered ? "ol" : "ul";
-      out.push(`<${tag}>${items.map((x) => `<li>${inline(x)}</li>`).join("")}</${tag}>`);
-    } else if (!l.trim()) { i++; }
-    else {  // paragraph (headings become bold lines)
-      const para = [];
-      while (i < lines.length && lines[i].trim() && !/^\s*(\||[-*]\s|\d+\.\s)/.test(lines[i])) para.push(lines[i++].replace(/^#+\s*(.*)$/, "**$1**"));
-      out.push(`<p>${para.map(inline).join("<br>")}</p>`);
-    }
-  }
-  return out.join("");
+// The latest messages, starting with a question as the API requires.
+function recentChat() {
+  const h = chatHistory.slice(-MAX_CHAT_MESSAGES);
+  while (h.length && h[0].role !== "user") h.shift();
+  return h;
 }
+
+// Claude can open a page for you; only paths of this app's own pages are followed.
+const isAppPath = (path) => typeof path === "string" && /^\/(?!\/)/.test(path) && !!parseRoute(path);
 
 function initChat() {
   const panel = $("#chat"), fab = $("#chat-fab"), log = $("#chat-log"), form = $("#chat-form"), input = $("#chat-input");
@@ -1166,13 +1283,12 @@ function initChat() {
     const gen = chatGen;
     try {
       const r = await api("/api/chat", { method: "POST", headers: { "Content-Type": "application/json" },
-                                         body: JSON.stringify({ messages: chatHistory }) });
+                                         body: JSON.stringify({ messages: recentChat() }) });
       if (gen !== chatGen) return;
       chatHistory.push({ role: "assistant", content: r.reply });
-      wait.innerHTML = md(r.reply) + r.actions.filter((a) => a.type === "open")
-        .map((a) => `<span class="opened">Opened ${esc(a.label)} →</span>`).join("<br>");
-      const go = r.actions.find((a) => a.type === "open");
-      if (go) navigate(go.path);
+      const opens = (r.actions || []).filter((a) => a.type === "open" && isAppPath(a.path));
+      wait.innerHTML = md(r.reply) + opens.map((a) => `<span class="opened">Opened ${esc(a.label)} →</span>`).join("<br>");
+      if (opens.length) navigate(opens[0].path);
     } catch (e) {
       if (gen !== chatGen) return;
       chatHistory.pop();  // let them ask again
@@ -1190,10 +1306,13 @@ function initChat() {
 // ---------- Boot ----------
 ["f-start", "f-end", "f-genre"].forEach((id) => $("#" + id).addEventListener("change", rerender));
 (async () => {
-  await claimSpotifyLogin();  // before initLanding, so its Spotify toast sees the rest of the query
   initLanding();
   initChat();
   const sharedSlug = new URLSearchParams(location.search).get("mixtape");
-  if (sharedSlug) showShared(sharedSlug);
-  else route();
+  if (sharedSlug) { showShared(sharedSlug); return; }  // a shared mixtape is public: no login needed
+  await migrateLegacyKey();
+  await refreshMe();
+  refreshCorner();
+  readReturnParams();
+  route();
 })();

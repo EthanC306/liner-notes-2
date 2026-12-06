@@ -4,10 +4,9 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Liner Notes</title>
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link href="https://fonts.googleapis.com/css2?family=Fraunces:ital,opsz,wght@0,9..144,400;0,9..144,700;0,9..144,900;1,9..144,400&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
+  <meta name="referrer" content="no-referrer">
+  <link rel="preload" href="/static/vendor/fonts/fraunces-latin-opsz-normal.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="/static/styles.css">
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
 </head>
 <body>
   <!-- Landing / upload -->
@@ -118,9 +117,9 @@
           </span>
         </h2>
         <ol>
-          <li>Go to <a href="https://www.spotify.com/account/privacy/" target="_blank" rel="noopener">spotify.com → Account → Privacy settings</a>.</li>
+          <li>Go to <a href="https://www.spotify.com/account/privacy/" target="_blank" rel="noopener noreferrer">spotify.com → Account → Privacy settings</a>.</li>
           <li>Tick <b>Account data</b> (arrives in a few days) and, for skips and your full history, <b>Extended streaming history</b> (can take up to 30 days).</li>
-          <li>Upload whichever arrives first. When the other one lands, upload it with your profile key and it merges.</li>
+          <li>Upload whichever arrives first. When the other one lands, upload it while logged in and it merges.</li>
         </ol>
       </section>
     </div>
@@ -176,7 +175,7 @@
         </div>
       </div>
       <form class="chat-form" id="chat-form">
-        <textarea id="chat-input" rows="1" placeholder="Ask about a song, artist, date…" aria-label="Your question" required></textarea>
+        <textarea id="chat-input" rows="1" placeholder="Ask about a song, artist, date…" aria-label="Your question" maxlength="4000" required></textarea>
         <button class="btn primary" id="chat-send" type="submit">Ask</button>
       </form>
     </section>
@@ -191,14 +190,15 @@
     <h2 id="auth-title">Sign up</h2>
     <form id="auth-form" novalidate>
       <label class="field" data-for="signup">Name (optional)<input name="name" autocomplete="nickname" maxlength="80"></label>
-      <label class="field" data-for="signup login forgot">Email<input name="email" type="email" autocomplete="email" required></label>
+      <label class="field" data-for="signup login forgot">Email<input name="email" type="email" autocomplete="email" maxlength="254" required></label>
       <label class="field" data-for="signup login reset"><span id="pw-label">Password</span>
-        <span class="pw-wrap"><input name="password" type="password" autocomplete="current-password" minlength="8" required>
+        <span class="pw-wrap"><input name="password" type="password" autocomplete="current-password" maxlength="256" required>
           <button class="pw-eye" type="button" aria-label="Show password" aria-pressed="false"></button></span></label>
       <label class="field" data-for="signup reset">Confirm password
-        <span class="pw-wrap"><input name="confirm" type="password" autocomplete="new-password" required>
+        <span class="pw-wrap"><input name="confirm" type="password" autocomplete="new-password" maxlength="256" required>
           <button class="pw-eye" type="button" aria-label="Show password" aria-pressed="false"></button></span></label>
-      <p class="muted auth-hint" data-for="signup reset">At least 8 characters.</p>
+      <p class="muted auth-hint" data-for="signup reset">At least 15 characters. A few unrelated words make a strong
+        password that's easy to remember. Common or easily guessed passwords are refused.</p>
       <p class="muted auth-hint" data-for="forgot">Enter your account email and we'll make you a link to choose a new password.</p>
       <p class="auth-error" id="auth-error" role="alert"></p>
       <button class="btn primary" id="auth-submit" type="submit">Sign up</button>
@@ -225,6 +225,8 @@
   </dialog>
 
   <div id="toast" class="toast" role="status" hidden></div>
+  <script src="/static/vendor/chart.umd.min.js"></script>
+  <script src="/static/lib.js"></script>
   <script src="/static/app.js"></script>
 </body>
 </html>

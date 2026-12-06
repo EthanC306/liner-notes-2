@@ -1,0 +1,26 @@
+# Tool settings only: the app isn't packaged. Dependencies are in requirements*.in (locked in requirements*.txt).
+
+[tool.ruff]
+line-length = 125
+target-version = "py312"
+extend-exclude = ["backend/migrations/versions"]
+
+[tool.ruff.lint]
+# pycodestyle, pyflakes, bugbear (likely bugs), pylint errors, and the flake8-bandit security rules.
+select = ["E", "F", "W", "B", "PLE", "S"]
+ignore = [
+  "B008",  # FastAPI's Depends()/Query() in argument defaults is the framework's documented style
+]
+
+[tool.ruff.lint.per-file-ignores]
+# Tests assert, use fixed passwords and fake keys, and start subprocesses on purpose.
+"tests/**" = ["S101", "S105", "S106", "S107", "S108", "S311", "S603", "S607", "S608", "B011"]
+# Sample data is random on purpose (not for security) and runs the app's own code.
+"scripts/**" = ["S311", "S603", "E501"]  # E501: the sample catalog is one row per line
+
+[tool.bandit]
+exclude_dirs = ["tests", ".venv"]
+
+[tool.coverage.run]
+branch = true
+omit = ["backend/migrations/*"]

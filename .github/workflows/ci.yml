@@ -34,8 +34,13 @@ jobs:
       - name: pip-audit (known vulnerabilities in the locked dependencies)
         run: pip-audit --require-hashes --disable-pip -r requirements.txt
       - name: The locks match their .in files
+        # Re-resolve starting from the committed pins (uv keeps the pins already in the output file while they still
+        # satisfy the .in), so this fails when a .in changes without `make lock`, not whenever a new version is
+        # released upstream. Upgrades come through Dependabot.
         run: |
           pip install uv==0.13.13
+          cp requirements.txt /tmp/req.txt
+          cp requirements-dev.txt /tmp/req-dev.txt
           uv pip compile --universal --generate-hashes --python-version 3.12 requirements.in -o /tmp/req.txt -q
           uv pip compile --universal --generate-hashes --python-version 3.12 requirements-dev.in -o /tmp/req-dev.txt -q
           diff <(grep -v '^#' requirements.txt) <(grep -v '^#' /tmp/req.txt)

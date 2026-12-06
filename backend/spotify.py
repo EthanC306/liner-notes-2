@@ -1,99 +1,159 @@
-"""Quick setup through the Spotify Web API.
+"""Quick setup through the Spotify Web API, and "log in with Spotify".
 
-The user connects Spotify once; we fetch a snapshot (top tracks and artists for three time ranges, the last 50 plays,
-and the songs in playlists they own) and store it. Access tokens are used for that one fetch and never saved.
+The user connects Spotify once; we fetch a snapshot (top tracks and artists for three time ranges, the last 50
+plays, and the songs in playlists they own) and store it. Access tokens are used for that one fetch and never saved.
+
+The OAuth 2.0 authorization code flow follows RFC 9700 (OAuth 2.0 Security Best Current Practice):
+* PKCE (RFC 7636, S256): an intercepted code is useless without the verifier, which never leaves the server.
+* state: 256 bits, single use, valid for ten minutes, stored only as a SHA-256 digest.
+* Browser binding: /start also sets an HttpOnly cookie holding a second random value, and the callback completes
+  only in the browser that started the login. So a link to our callback carrying someone else's code and state
+  (login CSRF: signing the victim into the attacker's account) fails.
+* A "connect to my profile" login completes only if that same profile is still logged in in this browser.
+* The redirect URI is fixed (SPOTIFY_REDIRECT_URI), and errors come back to the page as a short code
+  (?spotify_error=expired) that the page turns into a message: no free text is ever reflected from the URL.
+* Everything Spotify returns is type-checked and cleaned before it's stored; image URLs must be https on
+  Spotify's or Deezer's CDNs (the same hosts the Content-Security-Policy allows).
 
 Development Mode limits (Feb 2026): at most 5 users, each added in the Spotify developer dashboard, and the app owner
 needs Premium. The redirect URI must match one registered in the dashboard exactly (Spotify rejects "localhost";
 use http://127.0.0.1:8000/api/spotify/callback for local runs).
 """
+from __future__ import annotations
+
 import base64
 import json
-import os
-import secrets
+import logging
+import re
+import threading
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from urllib.parse import urlencode
+from datetime import timedelta
+from urllib.parse import urlencode, urlsplit
 
 import httpx
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import RedirectResponse
-from sqlalchemy import delete, select
+from sqlalchemy import delete, insert, select
+from sqlalchemy.exc import IntegrityError
 
-from db import ArtistImage, PlaylistTrack, Profile, SessionLocal, SpotifyLogin, SpotifySnapshot
+import auth
+import ratelimit
+import security
+import sessions
+from config import settings
+from db import (ArtistImage, OAuthState, PlaylistTrack, Profile, SpotifyLogin, SpotifySnapshot, lock_profile,
+                upsert, utcnow)
+from sessions import Auth, current_profile, get_db, optional_auth
+from validation import clean_text, track_uri, year_of
 
+log = logging.getLogger("linernotes.spotify")
 router = APIRouter(prefix="/api/spotify")
 
 AUTH_URL = "https://accounts.spotify.com/authorize"
-TOKEN_URL = "https://accounts.spotify.com/api/token"
+TOKEN_URL = "https://accounts.spotify.com/api/token"  # noqa: S105 - an endpoint URL, not a secret  # nosec B105
 API = "https://api.spotify.com/v1"
 SCOPES = "user-top-read user-read-recently-played playlist-read-private playlist-read-collaborative"
 RANGES = {"short_term": "Last 4 weeks", "medium_term": "Last 6 months", "long_term": "Last year"}
 MAX_PLAYLISTS = 30
-STATE_TTL = 600
+PLAYLIST_PAGES = 5  # up to 500 songs per playlist
+STATE_TTL = timedelta(minutes=10)
+MAX_STATE_LENGTH = 128  # real states are 43 characters; bound what gets hashed
+BROWSER_COOKIE, SECURE_BROWSER_COOKIE = "ln_oauth", "__Host-ln_oauth"
+CALLBACK_PATH = "/api/spotify/callback"
 
-# state -> (profile id or None for "sign up / log in with Spotify", redirect uri, expiry).
-# One server process, so memory is enough for a 10-minute login hop.
-_pending: dict[str, tuple[int | None, str, float]] = {}
-# one-time login code -> (profile key, expiry). Keeps the key itself out of the redirect URL and browser history.
-_logins: dict[str, tuple[str, float]] = {}
-LOGIN_TTL = 120
+# The page shows a message for each of these (see SPOTIFY_ERRORS in app.js).
+ERROR_CODES = frozenset({"cancelled", "expired", "browser", "session", "denied", "rate_limited", "unreachable",
+                         "failed", "identity"})
+
+_SPOTIFY_ID = re.compile(r"[0-9A-Za-z]{1,64}")  # playlist ids are base62; checked with fullmatch
+IMAGE_HOST_SUFFIXES = (".scdn.co", ".spotifycdn.com", ".dzcdn.net")  # keep in step with middleware.IMAGE_HOSTS
+# A plain lowercase DNS name: no userinfo ("@"), port (":"), IP literal ("[") or percent-escape ("%").
+_IMAGE_HOST = re.compile(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+")
+MAX_IMAGE_URL = 500
 
 
 class SpotifyError(Exception):
-    pass
+    """A failed Spotify step. `code` is one of ERROR_CODES."""
+
+    def __init__(self, code: str):
+        super().__init__(code)
+        self.code = code if code in ERROR_CODES else "failed"
 
 
-def db():
-    with SessionLocal() as s:
-        yield s
+def _redirect_uri(request: Request) -> str | None:
+    if settings.spotify_redirect_uri:
+        return settings.spotify_redirect_uri
+    base = settings.public_url or (None if settings.is_production else str(request.base_url).rstrip("/"))
+    return f"{base}{CALLBACK_PATH}" if base else None
 
 
-def fake_mode() -> bool:
-    """SPOTIFY_FAKE=1: no Spotify app needed. Connect skips Spotify's login and uses a built-in sample snapshot,
-    so the quick-setup flow can be tried and demoed without keys."""
-    return os.getenv("SPOTIFY_FAKE", "").lower() in ("1", "true", "yes")
+def safe_image_url(url: object) -> str | None:
+    """The URL if it's an https image on a CDN the page may load from; otherwise None.
+
+    Strict on purpose, because the URL ends up in an <img src>: printable ASCII only (urlsplit silently drops tabs
+    and newlines), and the whole authority must be a plain host name under IMAGE_HOST_SUFFIXES, so no userinfo
+    ("https://i.scdn.co@evil.example"), port, IP literal or escape can change which server the browser contacts.
+    """
+    if not isinstance(url, str) or len(url) > MAX_IMAGE_URL or not url.isascii() or not url.isprintable() \
+            or " " in url:
+        return None
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return None
+    host = parts.netloc
+    if parts.scheme != "https" or not _IMAGE_HOST.fullmatch(host) or not host.endswith(IMAGE_HOST_SUFFIXES):
+        return None
+    return url
 
 
-def _creds():
-    if fake_mode():
-        return ("fake", "fake")
-    cid, secret = os.getenv("SPOTIFY_CLIENT_ID"), os.getenv("SPOTIFY_CLIENT_SECRET")
-    return (cid, secret) if cid and secret else None
-
-
-def _redirect_uri(request: Request) -> str:
-    return os.getenv("SPOTIFY_REDIRECT_URI") or f"{str(request.base_url).rstrip('/')}/api/spotify/callback"
+def _smallest_image(images: object) -> str | None:
+    """Spotify lists images largest first; thumbnails want the last usable one."""
+    for img in reversed(images if isinstance(images, list) else []):
+        url = safe_image_url(img.get("url")) if isinstance(img, dict) else None
+        if url:
+            return url
+    return None
 
 
 # ---------- HTTP (kept small so tests can replace them) ----------
-def exchange_code(code: str, redirect_uri: str) -> str:
-    if fake_mode():
+def exchange_code(code: str, redirect_uri: str, code_verifier: str) -> str:
+    """Trade the authorization code for an access token (the PKCE token request: client_id + code_verifier)."""
+    if settings.spotify_fake:
         return "fake-token"
-    cid, secret = _creds()
-    auth = base64.b64encode(f"{cid}:{secret}".encode()).decode()
-    r = httpx.post(TOKEN_URL, timeout=15, headers={"Authorization": f"Basic {auth}"},
-                   data={"grant_type": "authorization_code", "code": code, "redirect_uri": redirect_uri})
+    r = httpx.post(TOKEN_URL, timeout=15, data={
+        "grant_type": "authorization_code", "code": code, "redirect_uri": redirect_uri,
+        "client_id": settings.spotify_client_id, "code_verifier": code_verifier})
     if r.status_code != 200:
-        raise SpotifyError("Spotify didn't accept the login. Try connecting again.")
-    return r.json()["access_token"]
+        log.warning("Spotify refused the token exchange (HTTP %s)", r.status_code)
+        raise SpotifyError("failed")
+    data = r.json()
+    token = data.get("access_token") if isinstance(data, dict) else None
+    if not isinstance(token, str) or not token:
+        raise SpotifyError("failed")
+    return token
 
 
 def api_get(token: str, path: str, **params) -> dict:
-    if fake_mode():
+    if settings.spotify_fake:
         return _fake_get(path, params)
     r = httpx.get(f"{API}{path}", params=params, timeout=15, headers={"Authorization": f"Bearer {token}"})
     if r.status_code == 403:
-        raise SpotifyError("Spotify refused access. While the app is in Development Mode, your Spotify account "
-                           "has to be added as a user in the app's Spotify developer dashboard (5 users max).")
+        raise SpotifyError("denied")  # Development Mode: this Spotify user isn't on the app's allowlist
     if r.status_code == 429:
-        raise SpotifyError("Spotify is rate limiting us. Wait a minute and connect again.")
-    r.raise_for_status()
-    return r.json()
+        raise SpotifyError("rate_limited")
+    if r.status_code != 200:
+        log.warning("Spotify API %s answered HTTP %s", path.split("/")[1] if "/" in path else path, r.status_code)
+        raise SpotifyError("failed")
+    data = r.json()
+    if not isinstance(data, dict):
+        raise SpotifyError("failed")
+    return data
 
 
-# ---------- Fake Spotify (SPOTIFY_FAKE=1) ----------
+# ---------- Fake Spotify (SPOTIFY_FAKE=1; refused in production by config.py) ----------
 def _fake_track(name, artist, year):
     return {"name": name, "type": "track", "uri": None, "artists": [{"name": artist}],
             "album": {"name": "", "release_date": f"{year}-01-01", "images": []}}
@@ -127,33 +187,45 @@ def _fake_get(path: str, params: dict) -> dict:
                           {"id": "fake2", "name": "Someone else's mix", "owner": {"id": "other"}}]}
     if path == "/playlists/fake1/items":
         return {"items": [{"item": _fake_track(*x)} for x in _FAKE_SONGS[2:8]], "next": None}
-    raise SpotifyError(f"Fake Spotify has no data for {path}")
+    raise SpotifyError("failed")
 
 
 # ---------- Artist photos (app-only token, no user login needed) ----------
 _app_token: tuple[str, float] | None = None  # (token, expiry)
+_app_token_lock = threading.Lock()
 MAX_IMAGE_NAMES = 40
 
 
 def app_token() -> str | None:
     """Client-credentials token for public catalog lookups. Cached until shortly before it expires."""
     global _app_token
-    creds = _creds()
-    if not creds or fake_mode():
+    if settings.spotify_fake or not (settings.spotify_client_id and settings.spotify_client_secret):
         return None
-    if _app_token and _app_token[1] > time.time():
-        return _app_token[0]
-    auth = base64.b64encode(f"{creds[0]}:{creds[1]}".encode()).decode()
-    try:
-        r = httpx.post(TOKEN_URL, timeout=10, headers={"Authorization": f"Basic {auth}"},
-                       data={"grant_type": "client_credentials"})
-    except httpx.HTTPError:
-        return None
-    if r.status_code != 200:
-        return None
-    body = r.json()
-    _app_token = (body["access_token"], time.time() + body.get("expires_in", 3600) - 60)
-    return _app_token[0]
+    with _app_token_lock:
+        if _app_token and _app_token[1] > time.monotonic():
+            return _app_token[0]
+        basic = base64.b64encode(f"{settings.spotify_client_id}:{settings.spotify_client_secret}".encode()).decode()
+        try:
+            r = httpx.post(TOKEN_URL, timeout=10, headers={"Authorization": f"Basic {basic}"},
+                           data={"grant_type": "client_credentials"})
+            body = r.json() if r.status_code == 200 else {}
+        except (httpx.HTTPError, ValueError):
+            return None
+        if not isinstance(body, dict):
+            return None
+        token, ttl = body.get("access_token"), body.get("expires_in", 3600)
+        if not isinstance(token, str) or not isinstance(ttl, int):
+            return None
+        _app_token = (token, time.monotonic() + max(ttl - 60, 0))
+        return token
+
+
+def _exact_match(items: object, name: str) -> dict | None:
+    """The result whose name is exactly `name`, ignoring case. A near miss would show the wrong person."""
+    for item in items if isinstance(items, list) else []:
+        if isinstance(item, dict) and isinstance(item.get("name"), str) and item["name"].casefold() == name.casefold():
+            return item
+    return None
 
 
 def search_artist_image(token: str, name: str) -> tuple[bool, str | None]:
@@ -161,17 +233,25 @@ def search_artist_image(token: str, name: str) -> tuple[bool, str | None]:
     try:
         r = httpx.get(f"{API}/search", timeout=10, headers={"Authorization": f"Bearer {token}"},
                       params={"q": name, "type": "artist", "limit": 5})
-    except httpx.HTTPError:
+        data = r.json() if r.status_code == 200 else None
+    except (httpx.HTTPError, ValueError):
         return False, None
-    if r.status_code != 200:
+    if not isinstance(data, dict):
         return False, None
-    items = [a for a in r.json().get("artists", {}).get("items", []) if a]
-    match = next((a for a in items if a.get("name", "").casefold() == name.casefold()), None)
+    artists = data.get("artists")
+    match = _exact_match(artists.get("items") if isinstance(artists, dict) else None, name)
     if not match:
-        return True, None  # don't guess: a near-miss would show the wrong person
-    imgs = sorted(match.get("images") or [], key=lambda i: i.get("width") or 0)
-    pick = next((i for i in imgs if (i.get("width") or 0) >= 160), imgs[-1] if imgs else None)
+        return True, None
+    listed = match.get("images") if isinstance(match.get("images"), list) else []
+    images = [i for i in listed if isinstance(i, dict) and safe_image_url(i.get("url"))]
+    images.sort(key=_width)
+    pick = next((i for i in images if _width(i) >= 160), images[-1] if images else None)
     return True, pick["url"] if pick else None
+
+
+def _width(image: dict) -> int:
+    width = image.get("width")
+    return width if isinstance(width, int) else 0
 
 
 DEEZER_SEARCH = "https://api.deezer.com/search/artist"
@@ -181,13 +261,12 @@ def deezer_artist_image(name: str) -> tuple[bool, str | None]:
     """Fallback photo source: Deezer's public search needs no key and works in demo mode too."""
     try:
         r = httpx.get(DEEZER_SEARCH, timeout=10, params={"q": name, "limit": 5})
-    except httpx.HTTPError:
+        data = r.json() if r.status_code == 200 else None
+    except (httpx.HTTPError, ValueError):
         return False, None
-    if r.status_code != 200 or "error" in r.json():
+    if not isinstance(data, dict) or "error" in data:
         return False, None
-    items = r.json().get("data") or []
-    match = next((a for a in items if a.get("name", "").casefold() == name.casefold()), None)
-    url = (match or {}).get("picture_medium") or ""
+    url = safe_image_url((_exact_match(data.get("data"), name) or {}).get("picture_medium"))
     # Deezer serves a generic silhouette for artists without a photo; its path has an empty hash.
     return True, url if url and "/artist//" not in url else None
 
@@ -205,63 +284,95 @@ def artist_images(s, names: list[str]) -> dict[str, str | None]:
     if not names:
         return {}
     # url "" = checked every source, nothing found. None rows predate the Deezer fallback, so retry them.
-    out = {r.artist: r.url for r in s.scalars(select(ArtistImage).where(ArtistImage.artist.in_(names)))
+    # Cached URLs are checked again on the way out: rows saved by older versions weren't held to today's rules.
+    out = {r.artist: safe_image_url(r.url) or "" for r in s.scalars(select(ArtistImage)
+                                                                     .where(ArtistImage.artist.in_(names)))
            if r.url is not None}
     misses = [n for n in names if n not in out]
     if misses:
         token = app_token()
+        found = {}
         with ThreadPoolExecutor(max_workers=6) as pool:
-            for name, (ok, url) in zip(misses, pool.map(lambda n: find_artist_image(token, n), misses)):
+            for name, (ok, url) in zip(misses, pool.map(lambda n: find_artist_image(token, n), misses), strict=True):
                 if ok:
-                    out[name] = url or ""
-                    s.merge(ArtistImage(artist=name, url=url or ""))
+                    found[name] = url or ""
+        out.update(found)
+        # An upsert: other people's requests may be caching the same artists right now.
+        upsert(s, ArtistImage, [{"artist": name, "url": url} for name, url in found.items()])
         s.commit()
     return {n: out.get(n) or None for n in names}
 
 
 # ---------- Snapshot ----------
+def _items(page: dict) -> list:
+    items = page.get("items")
+    return [i for i in items if isinstance(i, dict)] if isinstance(items, list) else []
+
+
 def _track(t: dict) -> dict:
-    album = t.get("album") or {}
-    return {"track": t["name"][:300], "artist": (t.get("artists") or [{}])[0].get("name", "Unknown")[:300],
-            "album": album.get("name", "")[:300], "uri": t.get("uri"),
-            "year": int(album["release_date"][:4]) if (album.get("release_date") or "")[:4].isdigit() else None,
-            "image": next((i["url"] for i in album.get("images", [])[-1:]), None)}
+    album = t.get("album") if isinstance(t.get("album"), dict) else {}
+    artists = t.get("artists") if isinstance(t.get("artists"), list) else []
+    first = artists[0] if artists and isinstance(artists[0], dict) else {}
+    return {"track": clean_text(t.get("name"), 300), "artist": clean_text(first.get("name"), 300) or "Unknown",
+            "album": clean_text(album.get("name"), 300), "uri": track_uri(t.get("uri")),
+            "year": year_of(album.get("release_date")), "image": _smallest_image(album.get("images"))}
+
+
+def _artist(a: dict) -> dict:
+    genres = a.get("genres") if isinstance(a.get("genres"), list) else []
+    return {"artist": clean_text(a.get("name"), 300), "genres": [g for g in (clean_text(x, 100) for x in genres) if g][:4],
+            "image": _smallest_image(a.get("images"))}
+
+
+def _played_at(value: object) -> str | None:
+    return value if isinstance(value, str) and len(value) <= 40 else None
 
 
 def fetch_snapshot(token: str) -> tuple[dict, list[dict]]:
     """Returns (snapshot, playlist_tracks) for one connected user."""
     me = api_get(token, "/me")
+    spotify_id = me.get("id") if isinstance(me.get("id"), str) and 0 < len(me["id"]) <= 255 else None
     top = {}
     for rng in RANGES:
-        tracks = api_get(token, "/me/top/tracks", time_range=rng, limit=50)["items"]
-        artists = api_get(token, "/me/top/artists", time_range=rng, limit=50)["items"]
-        top[rng] = {"tracks": [_track(t) for t in tracks],
-                    "artists": [{"artist": a["name"], "genres": a.get("genres", [])[:4],
-                                 "image": next((i["url"] for i in a.get("images", [])[-1:]), None)} for a in artists]}
-    recent = [{**_track(i["track"]), "played_at": i["played_at"]}
-              for i in api_get(token, "/me/player/recently-played", limit=50)["items"] if i.get("track")]
+        tracks = [_track(t) for t in _items(api_get(token, "/me/top/tracks", time_range=rng, limit=50))]
+        artists = [_artist(a) for a in _items(api_get(token, "/me/top/artists", time_range=rng, limit=50))]
+        top[rng] = {"tracks": [t for t in tracks if t["track"]], "artists": [a for a in artists if a["artist"]]}
+    recent = []
+    for item in _items(api_get(token, "/me/player/recently-played", limit=50)):
+        if isinstance(item.get("track"), dict) and (played_at := _played_at(item.get("played_at"))):
+            track = _track(item["track"])
+            if track["track"]:
+                recent.append({**track, "played_at": played_at})
 
     # Playlist songs are only readable for playlists the user owns or collaborates on.
     playlist_tracks, playlists = [], []
-    for pl in api_get(token, "/me/playlists", limit=50)["items"][:MAX_PLAYLISTS]:
-        if not pl or ((pl.get("owner") or {}).get("id") != me.get("id") and not pl.get("collaborative")):
+    for pl in _items(api_get(token, "/me/playlists", limit=50))[:MAX_PLAYLISTS]:
+        owner = pl.get("owner") if isinstance(pl.get("owner"), dict) else {}
+        pid = pl.get("id")
+        if not isinstance(pid, str) or not _SPOTIFY_ID.fullmatch(pid):
             continue
+        if owner.get("id") != spotify_id and pl.get("collaborative") is not True:
+            continue
+        name = clean_text(pl.get("name"), 300) or "Untitled"
         rows = []
-        path, params = f"/playlists/{pl['id']}/items", {"limit": 100}
-        for _ in range(5):  # up to 500 songs per playlist
-            page = api_get(token, path, **params)
-            for it in page.get("items", []):
+        params = {"limit": 100}
+        for _ in range(PLAYLIST_PAGES):
+            page = api_get(token, f"/playlists/{pid}/items", **params)
+            for it in _items(page):
                 t = it.get("item") or it.get("track")
-                if t and t.get("type", "track") == "track" and t.get("name"):
+                if isinstance(t, dict) and t.get("type", "track") == "track":
                     tr = _track(t)
-                    rows.append({"playlist": pl["name"][:300], "track": tr["track"], "artist": tr["artist"],
-                                 "album": tr["album"], "uri": tr["uri"]})
+                    if tr["track"]:
+                        rows.append({"playlist": name, "track": tr["track"], "artist": tr["artist"],
+                                     "album": tr["album"], "uri": tr["uri"]})
             if not page.get("next"):
                 break
             params = {"limit": 100, "offset": params.get("offset", 0) + 100}
-        playlists.append({"name": pl["name"], "tracks": len(rows)})
+        playlists.append({"name": name, "tracks": len(rows)})
         playlist_tracks += rows
-    return {"name": me.get("display_name") or "", "spotify_id": me.get("id"), "top": top, "recent": recent, "playlists": playlists}, playlist_tracks
+    snapshot = {"name": clean_text(me.get("display_name"), 80), "spotify_id": spotify_id, "top": top,
+                "recent": recent, "playlists": playlists}
+    return snapshot, playlist_tracks
 
 
 def quick_view(snapshot: dict) -> dict:
@@ -276,104 +387,164 @@ def quick_view(snapshot: dict) -> dict:
             "genres": genres.most_common(15), "decades": sorted(decades.items())}
 
 
+def _save_snapshot(s, profile_id: int, snapshot: dict, playlist_tracks: list[dict]) -> None:
+    """Store what Spotify sent; the caller commits. The profile is locked first (see db.lock_profile): the
+    playlists are replaced, and two replacements running at once would both survive."""
+    if not lock_profile(s, profile_id):
+        return  # erased a moment ago, from another tab
+    upsert(s, SpotifySnapshot, [{"profile_id": profile_id, "data": json.dumps(snapshot), "fetched_at": utcnow()}])
+    # The snapshot already has artist photos; seed the shared cache (other people's logins write to it too).
+    upsert(s, ArtistImage, [{"artist": a["artist"], "url": a["image"]}
+                            for top in snapshot["top"].values() for a in top["artists"] if a.get("image")])
+    if playlist_tracks:  # same table the export fills; a later export upload replaces these
+        s.execute(delete(PlaylistTrack).where(PlaylistTrack.profile_id == profile_id))
+        s.execute(insert(PlaylistTrack), [{**t, "profile_id": profile_id} for t in playlist_tracks])
+
+
+# ---------- browser binding ----------
+def _browser_cookie_name(request: Request) -> str:
+    return SECURE_BROWSER_COOKIE if sessions.is_https(request) else BROWSER_COOKIE
+
+
+def _read_browser_nonce(request: Request) -> str | None:
+    value = request.cookies.get(_browser_cookie_name(request))
+    return value if value and len(value) <= MAX_STATE_LENGTH else None
+
+
+def _clear_browser_cookie(response: Response, request: Request) -> None:
+    response.delete_cookie(_browser_cookie_name(request), path="/", secure=sessions.is_https(request),
+                           httponly=True, samesite="lax")
+
+
+def _claim_state(s, state: str) -> OAuthState | None:
+    """Look up a pending login by its state and consume it. Only one request can ever claim a state."""
+    if not state or len(state) > MAX_STATE_LENGTH:
+        return None
+    state_hash = security.digest(state)
+    pending = s.get(OAuthState, state_hash)
+    if pending is None:
+        return None
+    claimed = s.execute(delete(OAuthState).where(OAuthState.state_hash == state_hash)).rowcount
+    s.commit()
+    return pending if claimed == 1 else None
+
+
+def _login_profile(s, spotify_id: str, display_name: str) -> Profile:
+    """The profile linked to this Spotify user, created (with the link) on their first login."""
+    linked = s.get(SpotifyLogin, spotify_id)
+    if linked is not None:
+        return s.get(Profile, linked.profile_id)
+    profile = Profile(name=display_name or "Listener", share_code=auth.new_share_code())
+    s.add(profile)
+    s.flush()
+    s.add(SpotifyLogin(spotify_id=spotify_id, profile_id=profile.id))
+    try:
+        s.commit()
+    except IntegrityError:  # the same Spotify user finished logging in a moment ago, in another tab
+        s.rollback()
+        linked = s.get(SpotifyLogin, spotify_id)
+        return s.get(Profile, linked.profile_id)
+    return profile
+
+
 # ---------- Routes ----------
 @router.get("/status")
 def status():
-    return {"configured": _creds() is not None, "fake": fake_mode()}
+    return {"configured": settings.spotify_configured, "fake": settings.spotify_fake}
 
 
-@router.post("/start")
-def start(request: Request, x_profile_key: str | None = Header(None), s=Depends(db)):
-    """With a profile key: connect Spotify to that profile. Without: sign up or log in with Spotify."""
-    if not _creds():
+@router.post("/start", dependencies=[Depends(ratelimit.by_ip("spotify"))])
+def start(request: Request, response: Response, current: Auth | None = Depends(optional_auth), s=Depends(get_db)):
+    """Logged in: connect Spotify to this profile. Logged out (or in the shared demo): sign up or log in with
+    Spotify."""
+    redirect_uri = _redirect_uri(request)
+    if not settings.spotify_configured or redirect_uri is None:
         raise HTTPException(503, "Spotify isn't set up on this server (SPOTIFY_CLIENT_ID / SPOTIFY_CLIENT_SECRET).")
-    pid = None
-    if x_profile_key:
-        pid = s.scalar(select(Profile.id).where(Profile.secret == x_profile_key))
-        if not pid:
-            raise HTTPException(401, "Unknown profile key")
-    now = time.time()
-    for store in (_pending, _logins):
-        for k in [k for k, v in store.items() if v[-1] < now]:
-            del store[k]
-    state, redirect_uri = secrets.token_urlsafe(24), _redirect_uri(request)
-    _pending[state] = (pid, redirect_uri, now + STATE_TTL)
-    if fake_mode():  # skip Spotify's login page and come straight back, as if the user had approved
-        return {"url": "/api/spotify/callback?" + urlencode({"state": state, "code": "fake"})}
-    return {"url": f"{AUTH_URL}?" + urlencode({"client_id": _creds()[0], "response_type": "code", "scope": SCOPES,
-                                               "redirect_uri": redirect_uri, "state": state})}
-
-
-@router.get("/callback")
-def callback(state: str = "", code: str = "", error: str = "", s=Depends(db)):
-    pending = _pending.pop(state, None)
-    if error or not pending or pending[2] < time.time():
-        msg = "Spotify connection was cancelled." if error else "That Spotify login expired. Try connecting again."
-        return RedirectResponse("/?" + urlencode({"spotify_error": msg}), status_code=303)
-    pid, redirect_uri, _ = pending
-    try:
-        snapshot, playlist_tracks = fetch_snapshot(exchange_code(code, redirect_uri))
-    except SpotifyError as e:
-        return RedirectResponse("/?" + urlencode({"spotify_error": str(e)}), status_code=303)
-    except httpx.HTTPError:
-        return RedirectResponse("/?" + urlencode({"spotify_error": "Couldn't reach Spotify. Try again."}), status_code=303)
-    sid = snapshot.get("spotify_id")
-    linked = s.scalar(select(SpotifyLogin).where(SpotifyLogin.spotify_id == sid)) if sid else None
-    login_code = None
-    if pid is None:  # signing up or logging in with Spotify
-        if not sid:
-            return RedirectResponse("/?" + urlencode({"spotify_error": "Spotify didn't say who you are. Try again."}), status_code=303)
-        if linked:
-            pid = linked.profile_id
-        else:
-            p = Profile(name=(snapshot["name"] or "Listener")[:80], secret=secrets.token_urlsafe(24))
-            s.add(p); s.flush()
-            pid = p.id
-            s.add(SpotifyLogin(spotify_id=sid, profile_id=pid))
-        login_code = secrets.token_urlsafe(24)
-        _logins[login_code] = (s.get(Profile, pid).secret, time.time() + LOGIN_TTL)
-    elif sid and not linked and not s.scalar(select(SpotifyLogin).where(SpotifyLogin.profile_id == pid)):
-        s.add(SpotifyLogin(spotify_id=sid, profile_id=pid))  # lets them log in with Spotify next time
-    s.merge(SpotifySnapshot(profile_id=pid, data=json.dumps(snapshot)))
-    # The snapshot already has artist photos; seed the shared cache. The same artist usually appears in several
-    # time ranges, so collect one image per artist first: merging the same key twice in one session fails on commit.
-    images = {a["artist"]: a["image"] for top in snapshot["top"].values() for a in top["artists"] if a.get("image")}
-    for artist, url in images.items():
-        s.merge(ArtistImage(artist=artist, url=url))
-    if playlist_tracks:  # same table the export fills; a later export upload replaces these
-        s.execute(delete(PlaylistTrack).where(PlaylistTrack.profile_id == pid))
-        s.add_all(PlaylistTrack(profile_id=pid, **t) for t in playlist_tracks)
+    profile_id = current.profile.id if current is not None and not current.profile.is_demo else None
+    state, nonce = security.new_token(), security.new_token()
+    verifier, challenge = security.pkce_pair()
+    s.add(OAuthState(state_hash=security.digest(state), browser_hash=security.digest(nonce), profile_id=profile_id,
+                     redirect_uri=redirect_uri, code_verifier=verifier,
+                     expires_at=utcnow() + STATE_TTL))
     s.commit()
-    if login_code:
-        return RedirectResponse("/home?" + urlencode({"spotify": "connected", "spotify_login": login_code}), status_code=303)
-    return RedirectResponse("/home?spotify=connected", status_code=303)
+    secure = sessions.is_https(request)
+    response.set_cookie(_browser_cookie_name(request), nonce, max_age=int(STATE_TTL.total_seconds()), path="/",
+                        secure=secure, httponly=True, samesite="lax")
+    if settings.spotify_fake:  # skip Spotify's login page and come straight back, as if the user had approved
+        return {"url": f"{CALLBACK_PATH}?" + urlencode({"state": state, "code": "fake"})}
+    return {"url": f"{AUTH_URL}?" + urlencode({
+        "client_id": settings.spotify_client_id, "response_type": "code", "scope": SCOPES,
+        "redirect_uri": redirect_uri, "state": state, "code_challenge_method": "S256", "code_challenge": challenge})}
 
 
-@router.post("/login")
-def claim_login(body: dict, s=Depends(db)):
-    """Trade the one-time code from the Spotify redirect for the profile key."""
-    entry = _logins.pop(str(body.get("code", "")), None)
-    if not entry or entry[1] < time.time():
-        raise HTTPException(400, "That Spotify login expired. Try connecting again.")
-    p = s.scalar(select(Profile).where(Profile.secret == entry[0]))
-    if not p:
-        raise HTTPException(400, "That account no longer exists.")
-    return {"key": p.secret, "name": p.name}
+@router.get("/callback", dependencies=[Depends(ratelimit.by_ip("spotify"))])
+def callback(request: Request, state: str = "", code: str = "", error: str = "",
+             current: Auth | None = Depends(optional_auth), s=Depends(get_db)):
+    def back(path: str, **query) -> RedirectResponse:
+        resp = RedirectResponse(path + ("?" + urlencode(query) if query else ""), status_code=303)
+        _clear_browser_cookie(resp, request)
+        return resp
+
+    pending = _claim_state(s, state)
+    if pending is None or pending.expires_at <= utcnow():
+        return back("/", spotify_error="expired")
+    nonce = _read_browser_nonce(request)
+    if nonce is None or not security.constant_time_equals(security.digest(nonce), pending.browser_hash):
+        log.warning("Spotify callback arrived in a browser that didn't start the login; refused")
+        return back("/", spotify_error="browser")
+    if error:
+        return back("/", spotify_error="cancelled" if error == "access_denied" else "denied")
+    if not code or len(code) > 2048:
+        return back("/", spotify_error="failed")
+    if pending.profile_id is not None and (current is None or current.profile.id != pending.profile_id):
+        return back("/", spotify_error="session")  # logged out, or into another profile, since starting
+
+    try:
+        snapshot, playlist_tracks = fetch_snapshot(exchange_code(code, pending.redirect_uri, pending.code_verifier))
+    except SpotifyError as e:
+        return back("/", spotify_error=e.code)
+    except (httpx.HTTPError, ValueError):
+        return back("/", spotify_error="unreachable")
+
+    sid = snapshot["spotify_id"]
+    done = back("/home", spotify="connected")
+    if pending.profile_id is None:  # signing up or logging in with Spotify
+        if not sid:
+            return back("/", spotify_error="identity")
+        profile = _login_profile(s, sid, snapshot["name"])
+        _save_snapshot(s, profile.id, snapshot, playlist_tracks)
+        sessions.replace_session(s, request, done, profile, sessions.KIND_ACCOUNT)  # commits
+        return done
+
+    profile = current.profile
+    newly_linked = False
+    if sid and s.get(SpotifyLogin, sid) is None and \
+            s.scalar(select(SpotifyLogin.spotify_id).where(SpotifyLogin.profile_id == profile.id)) is None:
+        s.add(SpotifyLogin(spotify_id=sid, profile_id=profile.id))  # lets them log in with Spotify next time
+        newly_linked = True
+    _save_snapshot(s, profile.id, snapshot, playlist_tracks)
+    try:
+        s.commit()
+    except IntegrityError:  # linked elsewhere a moment ago: keep the snapshot, skip the link
+        s.rollback()
+        newly_linked = False
+        _save_snapshot(s, profile.id, snapshot, playlist_tracks)
+        s.commit()
+    if newly_linked and current.session.kind == sessions.KIND_GUEST:
+        # A guest who links Spotify can now log back in, so the session becomes an account session (rotated).
+        sessions.replace_session(s, request, done, profile, sessions.KIND_ACCOUNT)
+    return done
 
 
 @router.get("/artist-images")
-def images(names: list[str] = Query(default=[]), x_profile_key: str = Header(...), s=Depends(db)):
-    if not s.scalar(select(Profile.id).where(Profile.secret == x_profile_key)):
-        raise HTTPException(401, "Unknown profile key")
-    return artist_images(s, names)
+def images(names: list[str] = Query(default=[]), profile: Profile = Depends(current_profile), s=Depends(get_db)):
+    ratelimit.check("lookup", f"profile:{profile.id}")
+    return artist_images(s, [clean_text(n, 300) for n in names[:MAX_IMAGE_NAMES]])
 
 
 @router.get("/quick")
-def quick(x_profile_key: str = Header(...), s=Depends(db)):
-    p = s.scalar(select(Profile).where(Profile.secret == x_profile_key))
-    if not p:
-        raise HTTPException(401, "Unknown profile key")
-    snap = s.get(SpotifySnapshot, p.id)
+def quick(profile: Profile = Depends(current_profile), s=Depends(get_db)):
+    snap = s.get(SpotifySnapshot, profile.id)
     if not snap:
         raise HTTPException(404, "Spotify isn't connected for this profile.")
-    return {**quick_view(json.loads(snap.data)), "fetched_at": snap.fetched_at.isoformat()}
+    return {**quick_view(json.loads(snap.data)), "fetched_at": snap.fetched_at.isoformat() if snap.fetched_at else None}

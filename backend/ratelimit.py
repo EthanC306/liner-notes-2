@@ -44,10 +44,10 @@ LIMITS: dict[str, Limit] = {
     "ai": Limit(30, 600),  # Claude calls (notes, summary), per profile: they cost money
     "chat": Limit(20, 300),  # chat questions, per profile
     "spotify": Limit(10, 60),  # starting a Spotify login, per IP
-    "lookup": Limit(60, 60),  # artist photo lookups (up to 40 upstream calls each), per IP
+    "lookup": Limit(60, 60),  # artist photo lookups (up to 40 upstream calls each), per profile
     "public": Limit(120, 60),  # unauthenticated reads (shared mixtapes), per IP
     "demo": Limit(20, 60),  # demo sessions, per IP
-    "compare": Limit(30, 60),  # share-code lookups, per IP
+    "compare": Limit(30, 60),  # share-code lookups, per profile
     "export": Limit(5, 3600),  # full data exports, per profile
     "write": Limit(120, 60),  # saving mixtapes, tags and other small writes, per profile
 }

@@ -36,7 +36,9 @@ def _reset_message(to: str, link: str) -> EmailMessage:
     msg = EmailMessage()
     msg["Subject"] = "Reset your Liner Notes password"
     msg["From"] = settings.smtp_from or "Liner Notes <no-reply@localhost>"
-    msg["To"] = to  # validated by auth._email (no whitespace, so no header injection; EmailMessage also refuses CR/LF)
+    # The account's address, checked by validation.valid_email at signup (no whitespace, so no header injection;
+    # EmailMessage also refuses CR/LF).
+    msg["To"] = to
     msg.set_content(
         "Someone (hopefully you) asked to reset the password for your Liner Notes account.\n\n"
         f"Choose a new password here:\n{link}\n\n"

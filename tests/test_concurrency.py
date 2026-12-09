@@ -284,6 +284,41 @@ def test_shared_caches_take_the_same_key_from_many_requests_at_once(lookups, mak
         assert [count(model, **key(n)) for n in names] == [1] * len(names)
 
 
+@pytest.mark.parametrize("status,body,cached", [
+    (403, {"error": 10, "message": "Invalid API key - You must be granted a valid key by last.fm"}, None),
+    (200, {"error": 26, "message": "Suspended API key"}, None),
+    (429, {"error": 29, "message": "Rate limit exceeded"}, None),
+    (503, "<html>down</html>", None),
+    (200, {"error": 6, "message": "The artist you supplied could not be found"}, ("", "")),
+    (200, {"toptags": {"tag": [{"name": "Shoegaze"}]}, "similarartists": {"artist": [{"name": "Slowdive"}]}},
+     ("shoegaze", "Slowdive")),
+], ids=["bad-key", "suspended-key", "rate-limit", "outage", "unknown-artist", "ok"])
+def test_failed_lastfm_lookups_are_not_cached_as_empty(monkeypatch, status, body, cached):
+    """A broken key must not cache every artist as having no genres, which would outlast fixing the key."""
+    monkeypatch.setattr(settings, "lastfm_api_key", "test-key")
+    monkeypatch.setattr(settings, "musicbrainz_enabled", False)
+
+    class Answer:
+        status_code = status
+
+        def json(self):
+            if isinstance(body, str):
+                raise ValueError("not JSON")
+            return body
+
+    monkeypatch.setattr(enrich.httpx, "get", lambda url, **_kwargs: Answer())
+    artist = f"Some Band {uuid.uuid4().hex[:8]}"
+    pid = new_profile()
+    store(pid, plays(1, artist=artist))(threading.Barrier(1))
+    enrich.enrich_profile(pid)
+    with SessionLocal() as s:
+        info = s.get(ArtistInfo, artist)
+        if cached is None:
+            assert info is None or not info.looked_up
+        else:
+            assert info.looked_up and (info.genres, info.similar) == cached
+
+
 def test_shared_cache_rows_are_updated_in_place(lookups, monkeypatch):
     """An upsert updates a cached row; it doesn't fail on it or leave the old value."""
     names = [f"Cached Artist {uuid.uuid4().hex[:8]}"]

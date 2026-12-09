@@ -37,15 +37,31 @@ def _user_agent() -> dict[str, str]:
     return {"User-Agent": f"LinerNotes/1.0 (+{contact})"}
 
 
+LASTFM_NOT_FOUND = 6  # "The artist you supplied could not be found": a real answer, safe to cache as empty
+_lastfm_errors_logged: set[int] = set()
+
+
 def _lastfm(method: str, **params):
+    """The decoded answer, {} when Last.fm doesn't know the artist, or None when the request failed (a bad or
+    suspended key, a rate limit, an outage), which callers must not cache."""
     if not settings.lastfm_api_key:
         return None
     try:
         r = httpx.get("https://ws.audioscrobbler.com/2.0/", timeout=10, headers=_user_agent(),
                       params={"method": method, "api_key": settings.lastfm_api_key, "format": "json", **params})
-        return r.json() if r.status_code == 200 else None
+        data = r.json()
     except (httpx.HTTPError, ValueError):
         return None
+    if not isinstance(data, dict):
+        return None
+    if "error" in data:  # Last.fm reports errors in the body, with a 200 or a 4xx status
+        if data["error"] == LASTFM_NOT_FOUND:
+            return {}
+        if data["error"] not in _lastfm_errors_logged:  # once per code, not once per artist
+            _lastfm_errors_logged.add(data["error"])
+            log.warning("Last.fm %s failed: error %s, %s", method, data["error"], data.get("message"))
+        return None
+    return data if r.status_code == 200 else None
 
 
 def _names(items, limit: int) -> list[str]:
@@ -60,11 +76,16 @@ def _names(items, limit: int) -> list[str]:
     return out
 
 
-def lookup_artist(name: str) -> tuple[str, str]:
-    tags = _lastfm("artist.gettoptags", artist=name) or {}
+def lookup_artist(name: str) -> tuple[str, str] | None:
+    """(genres, similar artists), or None if Last.fm couldn't be asked: don't cache that, try again next time."""
+    tags = _lastfm("artist.gettoptags", artist=name)
+    if tags is None:
+        return None
     genres = [t.lower() for t in _names((tags.get("toptags") or {}).get("tag"), 8)
               if t.lower() not in JUNK_TAGS and not t.isdigit() and "," not in t and "|" not in t][:4]
-    sim = _lastfm("artist.getsimilar", artist=name, limit=15) or {}
+    sim = _lastfm("artist.getsimilar", artist=name, limit=15)
+    if sim is None:
+        return None
     similar = [a for a in _names((sim.get("similarartists") or {}).get("artist"), 15) if "|" not in a]
     return ",".join(genres), "|".join(similar)
 
@@ -146,7 +167,10 @@ def enrich_profile(profile_id: int, max_tracks: int = 150) -> None:
                 info = s.get(ArtistInfo, a)
                 if info and info.looked_up:
                     continue
-                genres, similar = lookup_artist(a)
+                found = lookup_artist(a)
+                if found is None:  # a failed request isn't "no genres": leave it unlooked-up so it's retried
+                    continue
+                genres, similar = found
                 upsert(s, ArtistInfo, [{"artist": a, "genres": genres, "similar": similar, "looked_up": True}])
                 s.commit()
 

@@ -374,6 +374,29 @@ This gets around Spotify's 5-user Development Mode cap, since no Spotify login i
 
 All the settings, with their defaults, are in [`.env.example`](.env.example). See also [SECURITY.md](SECURITY.md).
 
+### Render: deploy automatically once the tests pass
+
+The live copy runs on [Render](https://render.com) as a Docker service built from this repo. Every push to `main`
+runs the whole CI suite. If every job passes, the **Deploy to Render** job in [`ci.yml`](.github/workflows/ci.yml)
+tells Render to deploy that exact commit. It then waits until the live site reports that commit on `/healthz`
+(Render sets `RENDER_GIT_COMMIT`), and runs [`smoke/test_live.py`](smoke/test_live.py) against it. Those checks
+confirm that the site and its database answer, that the page and all its files load, and that the security headers
+and HTTPS redirect are in place. They also create a throwaway account, upload a small made-up export, read its
+stats and erase the account. A push that fails any test is never deployed.
+
+One-time setup:
+
+1. **Render → the service → Settings:**
+   * **Auto-Deploy: Off.** CI starts deploys now. Otherwise Render would also deploy untested pushes.
+   * **Health Check Path:** `/healthz`.
+   * **Deploy Hook:** copy the URL. Treat it like a password: anyone who has it can start a deploy.
+   * **Environment:** `PUBLIC_URL` set to the site's `https://` address.
+2. **GitHub → the repo → Settings → Secrets and variables → Actions:**
+   * Secret `RENDER_DEPLOY_HOOK_URL`: the deploy hook URL.
+   * Variable `RENDER_URL`: the same `https://` address as `PUBLIC_URL`, with no `/` at the end.
+
+To run the same checks against the live site by hand: `make smoke LIVE_URL=https://<your app>.onrender.com`.
+
 ## Configuration (environment variables)
 
 The ones you're most likely to set (the full list is in [`.env.example`](.env.example)):
@@ -439,6 +462,7 @@ backend/   main.py (API routes)  auth.py sessions.py security.py (accounts, sess
 frontend/  index.html  styles.css  lib.js (escaping, Markdown)  app.js  vendor/ (pinned, hash-checked)
 scripts/   make_sample_export.py  with_postgres.py
 tests/     pytest suites (see Tests), frontend/ (node --test)
+smoke/     checks against the deployed site, run by CI after each deploy to Render
 requirements*.in  (what we depend on)  requirements*.txt (the hash-pinned locks)
 Dockerfile, docker-compose.yml, docker-entrypoint.sh, .env.example, SECURITY.md
 .github/   workflows/ (ci, release, codeql)  dependabot.yml

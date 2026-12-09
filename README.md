@@ -13,12 +13,288 @@ Spotify gives every user, and instead of a scoreboard of top songs it shows how 
 It's a web app: a Python ([FastAPI](https://fastapi.tiangolo.com)) server with a database, and a plain
 HTML/CSS/JavaScript front end. It runs on your own computer.
 
-**Contents:** [Status](#status) · [How to build and run](#how-to-build-and-run) ·
+**Contents:** [How to build and run](#how-to-build-and-run) · [Status](#status) ·
 [External code, data and APIs](#external-code-data-and-apis) · [How LLMs were used](#how-llms-were-used) ·
 [REQUIREMENTS.md](REQUIREMENTS.md) (each requirement marked done, partly done or dropped) ·
 [REFLECTION.md](REFLECTION.md) (how LLMs were used to build it, and where they were wrong) ·
 [TESTING.md](TESTING.md) (dated testing and feedback history) ·
 [PLAN.md](PLAN.md) (design decisions and risks)
+
+## How to build and run
+
+There's nothing to compile. You download the project, install one program (Docker **or** Python), type a few
+commands, and then use the app in your web browser. Everything runs on your own computer: nothing you upload
+leaves it. You don't need a Spotify account to try it, because sample data is included.
+
+The first time takes about 15 to 30 minutes, mostly waiting for downloads. After that, starting it takes a few
+seconds.
+
+**Choose one way. You only need one, and both end with the app open in your browser:**
+
+* **[Way 1: Docker](#way-1-with-docker) (recommended).** Works the same on Windows, macOS and Linux. Use it if
+  you already have Docker, or don't mind installing it (it's free). **Already have Docker?** Download the project
+  ([Step 1](#step-1-download-liner-notes)), then go straight to [Start the app](#docker-start).
+* **[Way 2: Python](#way-2-with-python-no-docker).** Use it if you'd rather not install Docker, or Docker won't
+  run on your computer.
+
+### Before you start: using a terminal
+
+A **terminal** is a window where you type commands. All the steps below use one.
+
+**To open a terminal:**
+
+* **Windows:** click Start, type `PowerShell`, and open **Windows PowerShell**.
+* **macOS:** press **Cmd+Space**, type `Terminal`, and press **Enter**.
+* **Linux:** press **Ctrl+Alt+T**, or open **Terminal** from your apps.
+
+**To run a command:** type it, or copy it from this page and paste it into the terminal, exactly as shown. Then
+press **Enter** and wait until it finishes. To paste: **Ctrl+V** or right-click on Windows, **Cmd+V** on macOS,
+**Ctrl+Shift+V** on Linux. A command that finishes without printing anything usually worked.
+
+**To open a terminal *in the project folder*.** Most commands only work when the terminal is "in" the project
+folder (the folder you'll download in Step 1, the one that contains `README.md`):
+
+* **Windows:** open the folder in File Explorer, right-click an empty space inside it and choose **Open in
+  Terminal**. On Windows 10, hold **Shift** while you right-click and choose **Open PowerShell window here**.
+* **macOS and Linux:** open a terminal, type `cd` followed by a space (don't press Enter yet), drag the folder
+  from Finder or your file manager onto the terminal window, then press **Enter**.
+
+To check, type `dir` (Windows) or `ls` (macOS and Linux) and press **Enter**. If `README.md`,
+`docker-compose.yml` and `backend` are in the list, you're in the right place.
+
+### Step 1: Download Liner Notes
+
+1. Go to **https://github.com/EthanC306/liner-notes-2**.
+2. Click the green **Code** button, then **Download ZIP**.
+3. Unzip the downloaded file:
+   * **Windows:** right-click it, choose **Extract All**, then **Extract**.
+   * **macOS:** double-click it (Safari may already have unzipped it for you).
+   * **Linux:** right-click it and choose **Extract Here**.
+4. You now have a folder called `liner-notes-2-main`. This is **the project folder**. On Windows, Extract All
+   sometimes puts a second `liner-notes-2-main` folder inside the first one: the project folder is the one that
+   contains `README.md`. You can move it somewhere easy to find, like Documents.
+
+If you already use Git, you can run `git clone https://github.com/EthanC306/liner-notes-2.git` instead. The
+project folder is then called `liner-notes-2`.
+
+Now follow **either** Way 1 or Way 2.
+
+### Way 1: With Docker
+
+> **Already have Docker installed?** Skip steps 1 and 2 and go straight to
+> **[step 3, Start the app](#docker-start)**.
+
+**1. Check whether you already have Docker.** Open a terminal (any folder) and run these two commands:
+
+```
+docker --version
+docker compose version
+```
+
+* **Both print a version number** (like `Docker version 28.…` and `Docker Compose version v2.…`): you have
+  Docker. Skip to [step 3, Start the app](#docker-start).
+* **Either one says** `not recognized`, `command not found` or `'compose' is not a docker command`: install
+  Docker in step 2.
+
+**2. Install Docker Desktop (only if you don't have Docker).**
+
+1. Go to **https://www.docker.com/products/docker-desktop/** and download Docker Desktop for your computer:
+   * **Windows:** needs 64-bit Windows 10 or 11. If the installer offers to use **WSL 2**, leave that ticked.
+     Restart your computer if it asks you to.
+   * **macOS:** choose **Apple silicon** or **Intel chip**. To find out which one you have, open the Apple menu
+     and click **About This Mac**: "Chip: Apple M1" (or M2, M3...) means Apple silicon, and "Processor: ...
+     Intel" means Intel.
+   * **Linux:** follow the instructions on that page for your distribution.
+2. Run the installer and accept the default options.
+3. Open **Docker Desktop**. Accept the terms. You can skip signing in and skip the survey: you don't need a
+   Docker account.
+4. Wait until Docker Desktop shows **Engine running** (bottom-left corner, in green).
+5. Close any terminal you opened before installing and open a new one. Run the two commands from step 1 again.
+   Both should print a version number now.
+
+<a id="docker-start"></a>
+
+**3. Start the app.**
+
+1. Make sure Docker is running. Open **Docker Desktop** and wait until it shows **Engine running**. It has to be
+   open whenever you use the app (it's fine to minimize it). On Linux without Docker Desktop, Docker usually
+   runs by itself.
+2. Open a terminal **in the project folder** (see [Before you start](#before-you-start-using-a-terminal)) and
+   run:
+
+   ```
+   docker compose up --build
+   ```
+
+   The first time, this downloads and builds everything. It takes 3 to 10 minutes, and a lot of text scrolls
+   past. The app is ready when you see a line that ends in **`Application startup complete.`** Leave this window
+   open while you use the app.
+
+**4. Open the app.** In your web browser (Chrome, Firefox, Edge or Safari), go to **http://localhost:8000**.
+
+**5. Get the sample data.** Open a **second** terminal, also in the project folder (leave the first one
+running), and run these two commands. Type them exactly, including the space and the dot at the end:
+
+```
+docker compose cp app:/app/sample_export.zip .
+docker compose cp app:/app/friend_export.zip .
+```
+
+Two files, `sample_export.zip` and `friend_export.zip`, appear in the project folder. Now go to
+**[Try the app](#try-the-app)**.
+
+**Stopping it, and starting it again later**
+
+* **To stop it:** click on the first terminal window and press **Ctrl+C** (Ctrl, not Cmd, on a Mac too). Or open
+  Docker Desktop, go to **Containers**, and click the stop button next to the project.
+* **To start it again later:** open Docker Desktop and wait for **Engine running**. Then open a terminal in the
+  project folder and run `docker compose up` (without `--build`), wait for `Application startup complete.`, and
+  go to **http://localhost:8000**. Your accounts and uploads are still there. Use `--build` again only after
+  downloading a newer version of Liner Notes.
+* **To erase everything the app saved** (accounts and uploads): run `docker compose down -v` in the project
+  folder.
+
+**If something goes wrong (Docker)**
+
+| What you see | What to do |
+|---|---|
+| `Cannot connect to the Docker daemon`, `error during connect`, or `The system cannot find the file specified` | Docker Desktop isn't running. Open it, wait for **Engine running**, and run the command again. |
+| `no configuration file provided: not found` | The terminal isn't in the project folder. See [Before you start](#before-you-start-using-a-terminal). |
+| `port is already allocated` or `address already in use` | Something else is using the app's address, perhaps a copy of the app you started earlier (with Docker or Python). Stop it, or restart your computer, and try again. |
+| `permission denied` (Linux) | Put `sudo` and a space in front of the command, and type your password when asked. |
+| The browser says "This site can't be reached" | The app isn't ready yet. Wait for `Application startup complete.` in the first terminal, then reload the page. |
+
+### Way 2: With Python (no Docker)
+
+**1. Check whether you have Python 3.12 or newer.** Open a terminal and run:
+
+* **Windows:** `py --version`
+* **macOS and Linux:** `python3 --version`
+
+If it prints `Python 3.12` or higher (for example `Python 3.12.8` or `Python 3.13.1`), skip to step 3. If it
+says the command isn't found, or prints an older version such as `Python 3.10.12`, install Python in step 2.
+
+**2. Install Python (only if you need to).**
+
+* **Windows:** go to **https://www.python.org/downloads/** and click the big download button. Run the installer
+  and, on its first screen, **tick "Add python.exe to PATH"**. Then click **Install Now**. When it's done, close
+  your terminal and open a new one.
+* **macOS:** go to **https://www.python.org/downloads/**, download the macOS installer and run it. When it's done,
+  close Terminal and open it again.
+* **Linux (Ubuntu or Debian):** run `sudo apt update` and then `sudo apt install python3 python3-venv`. Ubuntu
+  24.04 and newer come with Python 3.12. On an older system that only has an older Python, use Docker (Way 1)
+  instead.
+
+Run the check from step 1 again: it should print 3.12 or higher now.
+
+**3. Install the app (only the first time).** Open a terminal **in the project folder** and run these commands
+one at a time, waiting for each to finish.
+
+Windows:
+
+```powershell
+py -m venv .venv
+.venv\Scripts\pip install --require-hashes -r requirements.txt
+.venv\Scripts\python scripts\make_sample_export.py --seed-db
+.venv\Scripts\python scripts\make_sample_export.py --friend
+```
+
+macOS and Linux:
+
+```bash
+python3 -m venv .venv
+.venv/bin/pip install --require-hashes -r requirements.txt
+.venv/bin/python scripts/make_sample_export.py --seed-db
+.venv/bin/python scripts/make_sample_export.py --friend
+```
+
+What they do:
+
+1. The first makes a `.venv` folder inside the project folder, where the app's packages go. Nothing is installed
+   anywhere else on your computer. It prints nothing.
+2. The second downloads and installs the packages the app needs. It takes a minute or two and ends with
+   `Successfully installed ...`.
+3. The last two create the sample data, `sample_export.zip` and `friend_export.zip`, in the project folder.
+
+**4. Start the app.** In the same terminal, run these two commands:
+
+Windows:
+
+```powershell
+cd backend
+..\.venv\Scripts\uvicorn main:app
+```
+
+macOS and Linux:
+
+```bash
+cd backend
+../.venv/bin/uvicorn main:app
+```
+
+The app is ready when you see a line that ends in **`Application startup complete.`** Leave this window open while
+you use the app.
+
+**5. Open the app.** In your web browser, go to **http://localhost:8000**. Now go to
+**[Try the app](#try-the-app)**.
+
+**Stopping it, and starting it again later**
+
+* **To stop it:** click on the terminal window and press **Ctrl+C** (Ctrl, not Cmd, on a Mac too).
+* **To start it again later:** open a terminal in the project folder and do step 4 again. You don't need to
+  repeat step 3. Your accounts and uploads are still there.
+
+**If something goes wrong (Python)**
+
+| What you see | What to do |
+|---|---|
+| `py` or `python3` is "not recognized" or "not found" right after installing | Close the terminal and open a new one. On Windows, if it still fails, run the Python installer again and make sure **Add python.exe to PATH** is ticked. |
+| `No such file or directory` or `Cannot find path` with `requirements.txt` or `scripts` in it | The terminal isn't in the project folder. See [Before you start](#before-you-start-using-a-terminal). |
+| `uvicorn` not found, or `No such file or directory` in step 4 | Check you ran `cd backend` first, and that step 3 finished with `Successfully installed ...`. |
+| `ensurepip is not available` (Linux) | Run `sudo apt install python3-venv`, delete the `.venv` folder in the project folder, and do step 3 again. |
+| `address already in use`, `Errno 98` or `WinError 10048` | Another copy of the app is already running (perhaps the Docker one). Stop it and try again. |
+| The browser says "This site can't be reached" | The app isn't running. Check the terminal from step 4 says `Application startup complete.`, then reload the page. |
+
+### Try the app
+
+1. In your browser, at **http://localhost:8000**, click **Sign up**. Any email address works (for example
+   `me@example.com`): no email is sent. Choose a password and remember it.
+2. Click **Upload your export** and choose `sample_export.zip` from the project folder. It reads about 31,000
+   plays in a few seconds.
+3. Look through the pages: eras, ghosted artists, skips, the listening clock, and the others.
+4. To try **Compare**: open a private (incognito) browser window, go to **http://localhost:8000**, sign up as a
+   second user with a different email, and upload `friend_export.zip`. Copy that user's **share code** from the
+   **You** page, then paste it into **Compare** in the first window.
+
+The artists and songs in the sample data are real, but the listening history is made up. To look at your own
+Spotify history instead, see [Using real data](#using-real-data).
+
+**Optional extras.** Genres for your own uploads (Last.fm), the "Ask your data" chat (Claude), the Spotify login
+and password-reset emails are off until you add keys for them. The app works without any of them. To turn them on,
+copy the file `.env.example` in the project folder to a new file named `.env`, fill in the keys you have (the file
+explains each one), and restart the app. To run the tests, see [Tests](#tests).
+
+### Other ways to run it (for developers)
+
+Run a released image without downloading the project:
+
+```bash
+docker run -p 127.0.0.1:8000:8000 -e PUBLIC_URL=http://localhost:8000 ghcr.io/ethanc306/liner-notes-2:latest
+```
+
+The image runs in production mode as an unprivileged user, so it needs `PUBLIC_URL` (the address people use)
+and refuses to start without it.
+
+For development, install the test tools too and turn on auto-reload:
+
+```bash
+python3 -m venv .venv && .venv/bin/pip install --require-hashes -r requirements-dev.txt
+.venv/bin/python scripts/make_sample_export.py --seed-db   # sample data
+.venv/bin/python scripts/make_sample_export.py --friend    # someone to compare with
+cd backend && ../.venv/bin/uvicorn main:app --reload
+```
+
+Or the short version: `make setup` once, then `make`.
 
 ## Status
 
@@ -73,91 +349,6 @@ without one. CI runs the full suite on both SQLite and Postgres for every change
   limit. The login lockout isn't affected, because it's kept in the database.
 * **[PLAN.md](PLAN.md) is out of date about the AI features.** It still describes Ollama, which was replaced by
   Claude (see [How LLMs were used](#how-llms-were-used)).
-
-## How to build and run
-
-There's nothing to compile: "building" means installing the dependencies, or building the Docker image. This
-takes about 10 minutes. Everything runs on your own computer: nothing is uploaded anywhere else, and you don't
-need a Spotify account.
-
-**Option A: Docker** (the same on Windows, macOS and Linux)
-
-1. Install [Docker Desktop](https://www.docker.com/products/docker-desktop/) and start it.
-2. In a terminal:
-   ```bash
-   git clone https://github.com/EthanC306/liner-notes-2.git
-   cd liner-notes-2
-   docker compose up --build
-   ```
-   The first build takes a few minutes. It's ready when the log says `Application startup complete`. Your data
-   is kept in a Docker volume between runs (`docker compose down -v` wipes it).
-3. Get a sample Spotify export to upload. In a **second** terminal, in the same `liner-notes-2` folder:
-   ```bash
-   docker compose cp app:/app/sample_export.zip .
-   docker compose cp app:/app/friend_export.zip .
-   ```
-
-**Option B: Python 3.12 or newer, without Docker**
-
-macOS / Linux:
-```bash
-git clone https://github.com/EthanC306/liner-notes-2.git
-cd liner-notes-2
-python3 -m venv .venv
-.venv/bin/pip install --require-hashes -r requirements.txt
-.venv/bin/python scripts/make_sample_export.py --seed-db
-.venv/bin/python scripts/make_sample_export.py --friend
-cd backend && ../.venv/bin/uvicorn main:app
-```
-
-Windows (PowerShell):
-```powershell
-git clone https://github.com/EthanC306/liner-notes-2.git
-cd liner-notes-2
-py -m venv .venv
-.venv\Scripts\pip install --require-hashes -r requirements.txt
-.venv\Scripts\python scripts\make_sample_export.py --seed-db
-.venv\Scripts\python scripts\make_sample_export.py --friend
-cd backend; ..\.venv\Scripts\uvicorn main:app
-```
-
-The `make_sample_export.py` commands create `sample_export.zip` and `friend_export.zip` in the `liner-notes-2`
-folder. The artists and songs in them are real, but the listening history is made up.
-
-**Then try it**
-
-1. Open **http://localhost:8000** and click **Sign up**. Any email address works; no email is sent.
-2. Click **Upload your export** and choose `sample_export.zip`. It reads about 31,000 plays in a few seconds.
-3. Look through the pages: eras, ghosted artists, skips, the listening clock, and the others.
-4. To try **Compare**: open a private/incognito window, sign up as a second user and upload `friend_export.zip`.
-   Copy that user's **share code** from the **You** page, then paste it into Compare in the first window.
-
-Stop the app with `Ctrl+C`. Accounts and uploads are kept for next time.
-
-To turn on the optional features (Last.fm, Claude, Spotify login, email), copy `.env.example` to `.env`, fill in
-what you need, and restart. To run the tests, see [Tests](#tests).
-
-### Other ways to run it
-
-Run a released image without cloning the repo:
-
-```bash
-docker run -p 127.0.0.1:8000:8000 -e PUBLIC_URL=http://localhost:8000 ghcr.io/ethanc306/liner-notes-2:latest
-```
-
-The image runs in production mode as an unprivileged user, so it needs `PUBLIC_URL` (the address people use)
-and refuses to start without it.
-
-For development, install the test tools too and turn on auto-reload:
-
-```bash
-python3 -m venv .venv && .venv/bin/pip install --require-hashes -r requirements-dev.txt
-.venv/bin/python scripts/make_sample_export.py --seed-db   # sample data
-.venv/bin/python scripts/make_sample_export.py --friend    # someone to compare with
-cd backend && ../.venv/bin/uvicorn main:app --reload
-```
-
-Or the short version: `make setup` once, then `make`.
 
 ## Using real data
 

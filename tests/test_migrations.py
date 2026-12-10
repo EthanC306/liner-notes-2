@@ -419,3 +419,90 @@ def test_migrations_leave_a_new_sqlite_database_in_wal(tmp_path):
         assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
     finally:
         conn.close()
+
+
+# ---------- profile ids are never reused (0004) ----------
+CHILD_TABLES = ("accounts", "sessions", "oauth_states", "plays", "playlist_tracks", "spotify_snapshots",
+                "spotify_logins", "local_tags", "mixtapes")
+
+
+def sqlite_contents(url: str) -> dict:
+    """Every row of every table, and every table's indexes and foreign keys: all that rebuilding profiles must keep."""
+    engine = connect(url)
+    try:
+        with engine.connect() as conn:
+            insp = sa.inspect(conn)
+            names = sorted(n for n in insp.get_table_names() if n not in ("alembic_version", "sqlite_sequence"))
+            rows = {n: sorted((sorted(r.items()) for r in conn.execute(sa.text(f'SELECT * FROM "{n}"')).mappings()),
+                              key=repr) for n in names}
+            indexes = {n: sorted(insp.get_indexes(n), key=lambda i: i["name"]) for n in names}
+            fks = {n: insp.get_foreign_keys(n) for n in names}
+            return {"rows": rows, "indexes": indexes, "foreign_keys": fks}
+    finally:
+        engine.dispose()
+
+
+def profiles_sql(path: Path) -> str:
+    with sqlite3.connect(path) as conn:
+        return conn.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'profiles'").fetchone()[0]
+
+
+def test_upgrading_a_populated_sqlite_database_stops_profile_ids_being_reused(tmp_path):
+    """0004 rebuilds profiles with AUTOINCREMENT. Every id, every row that depends on a profile, every index and
+    foreign key survives it; afterwards an erased profile's id is never given out again, and erasing a profile
+    still cascades to its rows."""
+    path = tmp_path / "populated.db"
+    url = f"sqlite:///{path}"
+    make_legacy(url)  # profiles 1-4, with plays, playlists, an account, Spotify, local tags and a mixtape
+    alembic(url, command.upgrade, "0003")  # the schema just before 0004
+    when = datetime(2024, 6, 1)
+    engine = connect(url)
+    with engine.begin() as conn:  # rows in the tables 0002 added, too
+        conn.execute(sa.text("INSERT INTO sessions (token_hash, profile_id, kind, created_at, last_seen_at, expires_at) "
+                             "VALUES ('t3', 3, 'account', :w, :w, :w), ('t4', 4, 'guest', :w, :w, :w)"), {"w": when})
+        conn.execute(sa.text("INSERT INTO oauth_states (state_hash, browser_hash, profile_id, redirect_uri, "
+                             "code_verifier, expires_at) VALUES ('s3', 'b3', 3, 'https://x/cb', 'v', :w)"), {"w": when})
+    engine.dispose()
+    assert "AUTOINCREMENT" not in profiles_sql(path).upper()
+    before = sqlite_contents(url)
+    assert all(before["rows"][t] for t in CHILD_TABLES), "every table that depends on profiles has rows"
+
+    migrate.upgrade(url)
+    assert migrate.current_revision(url) == HEAD and schema_drift(url) == []
+    assert sqlite_contents(url) == before  # same ids, same rows everywhere, same indexes and foreign keys
+    assert "AUTOINCREMENT" in profiles_sql(path).upper()
+    with sqlite3.connect(path) as conn:
+        conn.execute("PRAGMA foreign_keys=ON")
+        assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+        assert conn.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+        assert conn.execute("SELECT seq FROM sqlite_sequence WHERE name = 'profiles'").fetchone() == (4,)
+        # The newest profile is erased; the next one gets a new id, not its id.
+        new = conn.execute("INSERT INTO profiles (name, share_code) VALUES ('new', 'code-new')").lastrowid
+        assert new == 5
+        conn.execute("DELETE FROM profiles WHERE id = 5")
+        assert conn.execute("INSERT INTO profiles (name, share_code) VALUES ('next', 'code-next')").lastrowid == 6
+        # The child tables still point at profiles, with their cascades: erasing profile 3 takes its rows with it.
+        conn.execute("DELETE FROM profiles WHERE id = 3")
+        for table in CHILD_TABLES:
+            assert conn.execute(f"SELECT COUNT(*) FROM {table} WHERE profile_id = 3").fetchone() == (0,), table
+        assert conn.execute("SELECT COUNT(*) FROM plays WHERE profile_id = 4").fetchone() == (40,)  # others kept
+
+    alembic(url, command.downgrade, "0003")  # and back: the same rows, without AUTOINCREMENT
+    assert migrate.current_revision(url) == "0003" and "AUTOINCREMENT" not in profiles_sql(path).upper()
+    with sqlite3.connect(path) as conn:
+        assert [r[0] for r in conn.execute("SELECT id FROM profiles ORDER BY id")] == [1, 2, 4, 6]
+        assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+
+
+def test_profile_ids_on_a_new_database_are_never_reused(blank_url):
+    """The same on a database migrated from empty, on SQLite and on Postgres (where a sequence always did this)."""
+    migrate.upgrade(blank_url)
+    engine = connect(blank_url)
+    try:
+        with engine.begin() as conn:
+            insert = sa.text("INSERT INTO profiles (name, share_code) VALUES (:n, :n) RETURNING id")
+            first = conn.execute(insert, {"n": "first"}).scalar_one()
+            conn.execute(sa.text("DELETE FROM profiles WHERE id = :i"), {"i": first})
+            assert conn.execute(insert, {"n": "second"}).scalar_one() > first
+    finally:
+        engine.dispose()

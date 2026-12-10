@@ -10,6 +10,8 @@ breaks things shows up reliably. Every case here failed before the fix it guards
 * Erasing an account while an upload was being stored deadlocked on Postgres (so the erasure failed) and failed
   the upload with a foreign-key error on SQLite. Now the upload either finishes first and is erased along with
   the rest, or gets a clean 409.
+* SQLite gave an erased profile's id to the next new profile, so an upload that had looked up the erased profile
+  was stored in a stranger's (and a Spotify login linked to it). Profile ids are never reused now.
 * Per-profile caps (mixtapes, local tags) hold exactly when many saves arrive at once.
 * MusicBrainz turns are booked in the database, so several server processes together send one request per
   interval. Each process used to pace only itself, so N processes sent N.
@@ -215,6 +217,32 @@ def test_an_upload_to_an_account_erased_meanwhile_gets_a_clean_409(client, user,
     assert r.status_code == 409 and "deleted" in r.json()["detail"]
     assert count(Profile, id=pid) == count(Play, profile_id=pid) == 0
     assert client.get("/api/me").status_code == 401  # its sessions went with it
+
+
+def test_an_upload_to_an_erased_account_never_lands_in_a_newer_profile(client, user, monkeypatch):
+    """As above, but someone else starts a profile between the erasure and the upload being stored. On SQLite, a
+    table without AUTOINCREMENT hands out the highest id again once its row is deleted, so the newcomer got the
+    erased profile's id: the upload's lock (by id) matched the newcomer's row, and the erased user's history was
+    stored in a stranger's profile with a 200. Profile ids are never reused now, on either database."""
+    with SessionLocal() as s:
+        pid = s.scalar(select(Account.profile_id).where(Account.email == user["email"]))
+        assert pid == s.scalar(select(func.max(Profile.id)))  # the newest profile: the id SQLite used to reuse
+    real_parse = main.parse_export
+    newcomer = {}
+
+    def parse_then_erase_then_someone_new(blobs):
+        parsed = real_parse(blobs)
+        with SessionLocal() as s:
+            delete_profile(s, pid)
+            s.commit()
+        newcomer["id"] = new_profile()
+        return parsed
+
+    monkeypatch.setattr(main, "parse_export", parse_then_erase_then_someone_new)
+    r = client.post("/api/upload", files=upload_files(basic_rows(50)))
+    assert count(Play, profile_id=newcomer["id"]) == 0, "the erased user's upload went into someone else's profile"
+    assert r.status_code == 409 and "deleted" in r.json()["detail"]
+    assert newcomer["id"] != pid
 
 
 # ---------- shared caches ----------

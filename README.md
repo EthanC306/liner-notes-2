@@ -369,6 +369,12 @@ This gets around Spotify's 5-user Development Mode cap, since no Spotify login i
 * Email for password resets: `SMTP_HOST`, `SMTP_FROM` and credentials (TLS, certificate checked).
 * Schema changes are applied at startup by migrations (Alembic), under a lock, so several instances can start
   at once. SQLite databases are backed up first; delete the `.bak` once the upgrade is verified.
+* **On SQLite, stop the old version before starting the new one** (no rolling or blue-green deploys onto the
+  same database file). Migration 0004 stops SQLite reusing an erased profile's id, but an id erased just before
+  the upgrade can still be given out once more. That's only a problem for a request the old version started
+  before the upgrade and finishes after it, which a full stop rules out. Render does this on its own for a
+  service with a disk: it stops the old instance before starting the new one. Docker Compose does too when it
+  recreates the container. Postgres doesn't need this.
 * Production refuses unsafe settings at startup (`SPOTIFY_FAKE`, `CLAUDE_LOCAL`, reset links in the log,
   plain-HTTP URLs, unencrypted SMTP to another machine) and says which and why.
 

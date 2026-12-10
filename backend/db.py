@@ -105,6 +105,10 @@ class Profile(Base):
         Index("ix_profiles_share_code", "share_code", unique=True),
         Index("ix_profiles_demo_role", "demo_role", unique=True),
         Index("ix_profiles_legacy_key_hash", "legacy_key_hash", unique=True),
+        # Never hand out an erased profile's id again (Postgres never does; SQLite does without this). A request
+        # that looked its profile up before an erasure finds it gone by id (lock_profile), instead of finding a
+        # newcomer under the same id and writing the erased user's data into it.
+        {"sqlite_autoincrement": True},
     )
 
     @property

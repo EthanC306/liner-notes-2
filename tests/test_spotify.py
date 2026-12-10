@@ -24,8 +24,8 @@ import security
 import spotify
 from config import settings
 from conftest import PASSWORD, unique_email
-from db import (ArtistImage, AuthSession, Base, OAuthState, PlaylistTrack, Profile, SessionLocal, SpotifyLogin,
-                SpotifySnapshot, utcnow)
+from db import (Account, ArtistImage, AuthSession, Base, OAuthState, PlaylistTrack, Profile, SessionLocal,
+                SpotifyLogin, SpotifySnapshot, delete_profile, utcnow)
 from helpers import basic_rows, upload_files
 
 REDIRECT = "http://testserver/api/spotify/callback"
@@ -382,6 +382,45 @@ def test_connecting_refuses_a_different_account(client, user, fake):
     client.post("/api/auth/signup", json={"email": unique_email(), "password": PASSWORD})
     assert come_back(client, state=q["state"], code="c") == failed("session")
     assert fake.exchanges == [] and not client.get("/api/me").json()["spotify"]
+
+
+def test_connecting_an_account_erased_meanwhile_never_links_a_newer_profile(client, user, fake, new_client,
+                                                                             monkeypatch):
+    """The account is erased (from another tab) while Spotify is being asked for the snapshot, and someone else
+    starts a profile before the callback stores it. SQLite used to give the newcomer the erased profile's id, so
+    the callback linked the erased user's Spotify login to the newcomer's profile: their next "Log in with
+    Spotify" opened a stranger's data. Profile ids are never reused now, on either database."""
+    with SessionLocal() as s:
+        pid = s.scalar(select(Account.profile_id).where(Account.email == user["email"]))
+        assert pid == s.scalar(select(func.max(Profile.id)))  # the newest profile: the id SQLite used to reuse
+    newcomer = {}
+    real_exchange = fake.exchange_code
+
+    def exchange_then_erase_then_someone_new(code, redirect_uri, code_verifier):
+        token = real_exchange(code, redirect_uri, code_verifier)
+        with SessionLocal() as s:
+            delete_profile(s, pid)
+            s.commit()
+            someone = Profile(name="Newcomer", share_code=security.new_token(16))
+            s.add(someone)
+            s.commit()
+            newcomer.update(id=someone.id, share_code=someone.share_code)
+        return token
+
+    q = authorize(client)
+    monkeypatch.setattr(spotify, "exchange_code", exchange_then_erase_then_someone_new)
+    assert come_back(client, state=q["state"], code="c") == failed("session")  # not a 500, not "connected"
+    sid = fake.me["id"]
+    assert count(SpotifyLogin, SpotifyLogin.profile_id == newcomer["id"]) == 0, \
+        "the erased user's Spotify login was linked to someone else's profile"
+    assert count(SpotifySnapshot, SpotifySnapshot.profile_id == newcomer["id"]) == 0
+    assert count(PlaylistTrack, PlaylistTrack.profile_id == newcomer["id"]) == 0
+    assert newcomer["id"] != pid
+    assert count(SpotifyLogin, SpotifyLogin.spotify_id == sid) == 0  # the erased profile's link didn't survive
+    monkeypatch.setattr(spotify, "exchange_code", real_exchange)
+    other = new_client()
+    assert log_in(other) == CONNECTED  # logging in with that Spotify account later starts a profile of its own
+    assert other.get("/api/me").json()["share_code"] != newcomer["share_code"]
 
 
 def test_a_guest_who_links_spotify_can_log_back_in(client, fake, new_client):

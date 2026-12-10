@@ -387,11 +387,12 @@ def quick_view(snapshot: dict) -> dict:
             "genres": genres.most_common(15), "decades": sorted(decades.items())}
 
 
-def _save_snapshot(s, profile_id: int, snapshot: dict, playlist_tracks: list[dict]) -> None:
+def _save_snapshot(s, profile_id: int, snapshot: dict, playlist_tracks: list[dict]) -> bool:
     """Store what Spotify sent; the caller commits. The profile is locked first (see db.lock_profile): the
-    playlists are replaced, and two replacements running at once would both survive."""
+    playlists are replaced, and two replacements running at once would both survive. Returns False, storing
+    nothing, if the profile was erased meanwhile (from another tab, while Spotify answered)."""
     if not lock_profile(s, profile_id):
-        return  # erased a moment ago, from another tab
+        return False
     upsert(s, SpotifySnapshot, [{"profile_id": profile_id, "data": json.dumps(snapshot), "fetched_at": utcnow()}])
     # The snapshot already has artist photos; seed the shared cache (other people's logins write to it too).
     upsert(s, ArtistImage, [{"artist": a["artist"], "url": a["image"]}
@@ -399,6 +400,7 @@ def _save_snapshot(s, profile_id: int, snapshot: dict, playlist_tracks: list[dic
     if playlist_tracks:  # same table the export fills; a later export upload replaces these
         s.execute(delete(PlaylistTrack).where(PlaylistTrack.profile_id == profile_id))
         s.execute(insert(PlaylistTrack), [{**t, "profile_id": profile_id} for t in playlist_tracks])
+    return True
 
 
 # ---------- browser binding ----------
@@ -516,23 +518,27 @@ def callback(request: Request, state: str = "", code: str = "", error: str = "",
         sessions.replace_session(s, request, done, profile, sessions.KIND_ACCOUNT)  # commits
         return done
 
-    profile = current.profile
+    pid = current.profile.id  # read once: a rollback below expires the profile object
     newly_linked = False
     if sid and s.get(SpotifyLogin, sid) is None and \
-            s.scalar(select(SpotifyLogin.spotify_id).where(SpotifyLogin.profile_id == profile.id)) is None:
-        s.add(SpotifyLogin(spotify_id=sid, profile_id=profile.id))  # lets them log in with Spotify next time
+            s.scalar(select(SpotifyLogin.spotify_id).where(SpotifyLogin.profile_id == pid)) is None:
+        s.add(SpotifyLogin(spotify_id=sid, profile_id=pid))  # lets them log in with Spotify next time
         newly_linked = True
-    _save_snapshot(s, profile.id, snapshot, playlist_tracks)
+    if not _save_snapshot(s, pid, snapshot, playlist_tracks):
+        s.rollback()  # erased while Spotify answered: link nothing to it
+        return back("/", spotify_error="session")
     try:
         s.commit()
     except IntegrityError:  # linked elsewhere a moment ago: keep the snapshot, skip the link
         s.rollback()
         newly_linked = False
-        _save_snapshot(s, profile.id, snapshot, playlist_tracks)
+        if not _save_snapshot(s, pid, snapshot, playlist_tracks):
+            s.rollback()
+            return back("/", spotify_error="session")
         s.commit()
     if newly_linked and current.session.kind == sessions.KIND_GUEST:
         # A guest who links Spotify can now log back in, so the session becomes an account session (rotated).
-        sessions.replace_session(s, request, done, profile, sessions.KIND_ACCOUNT)
+        sessions.replace_session(s, request, done, current.profile, sessions.KIND_ACCOUNT)
     return done
 
 

@@ -9,9 +9,11 @@ on:
 permissions:
   contents: read
 
+# A newer push to a pull request cancels the older run. On main, runs wait their turn instead: cancelling one
+# could cut a deploy, or the live check's throwaway account, off halfway.
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # Every action is pinned to a full commit SHA (the tag it was is in the comment): a tag can be moved to other code,
 # a commit can't. Dependabot keeps these up to date.
@@ -28,7 +30,7 @@ jobs:
           python-version: "3.12"
       - run: pip install --require-hashes -r requirements-dev.txt
       - name: Ruff (lint)
-        run: ruff check backend scripts tests
+        run: ruff check backend scripts tests smoke
       - name: Bandit (security lint)
         run: bandit -q -c pyproject.toml -r backend scripts
       - name: pip-audit (known vulnerabilities in the locked dependencies)
@@ -125,3 +127,62 @@ jobs:
           test "$(docker inspect -f '{{.State.Health.Status}}' app)" = healthy
       - if: failure()
         run: docker logs app || true
+
+  deploy:
+    # Only a push to main, and only once every job above has passed. Needs, in the repo's settings:
+    #   secret   RENDER_DEPLOY_HOOK_URL  the service's deploy hook (Render: Settings → Deploy Hook)
+    #   variable RENDER_URL              the site's address, e.g. https://liner-notes.onrender.com
+    name: Deploy to Render, then check the live site
+    needs: [checks, test, browser, docker]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment:
+      name: production
+      url: ${{ vars.RENDER_URL }}
+    env:
+      RENDER_URL: ${{ vars.RENDER_URL }}
+    steps:
+      - name: Settings are in place
+        env:
+          HOOK: ${{ secrets.RENDER_DEPLOY_HOOK_URL }}
+        run: |
+          [ -n "$HOOK" ] || { echo "::error::Add the secret RENDER_DEPLOY_HOOK_URL (Render: Settings → Deploy Hook)"; exit 1; }
+          [ -n "$RENDER_URL" ] || { echo "::error::Add the variable RENDER_URL (the site's https:// address)"; exit 1; }
+      - name: Deploy this commit
+        # ref= deploys exactly the commit that was tested, not whatever main is by now. The hook URL is a secret:
+        # anyone holding it can redeploy, so it's never printed (GitHub masks it in the log too).
+        env:
+          HOOK: ${{ secrets.RENDER_DEPLOY_HOOK_URL }}
+        run: |
+          case "$HOOK" in *\?*) sep='&' ;; *) sep='?' ;; esac
+          code=$(curl -sS -o /tmp/deploy.json -w '%{http_code}' -X POST "${HOOK}${sep}ref=${GITHUB_SHA}")
+          cat /tmp/deploy.json; echo
+          case "$code" in
+            200) echo "Render started the deploy." ;;
+            202) echo "Render queued it behind a deploy already running." ;;
+            *) echo "::error::Render's deploy hook answered HTTP $code"; exit 1 ;;
+          esac
+      - name: Wait until the live site runs this commit
+        # Render builds the Dockerfile, then switches traffic once /healthz answers. Its health check path should be
+        # /healthz. On the free plan the first request also wakes the service up, which can take a minute.
+        run: |
+          for i in $(seq 1 120); do
+            if curl -sf --max-time 30 "$RENDER_URL/healthz" | grep -q "\"version\":\"${GITHUB_SHA}\""; then
+              echo "Live after about $((i * 10)) seconds."; exit 0
+            fi
+            sleep 10
+          done
+          echo "::error::After 20 minutes $RENDER_URL still doesn't run ${GITHUB_SHA}. See the deploy's log on Render."
+          curl -s --max-time 30 "$RENDER_URL/healthz"; exit 1
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
+        with:
+          python-version: "3.12"
+      - run: pip install --require-hashes -r requirements-dev.txt
+      - name: Check the live site (smoke/test_live.py)
+        env:
+          LIVE_URL: ${{ vars.RENDER_URL }}
+          EXPECTED_VERSION: ${{ github.sha }}
+        run: pytest smoke -q

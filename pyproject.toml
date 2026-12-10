@@ -17,6 +17,8 @@ ignore = [
 "tests/**" = ["S101", "S105", "S106", "S107", "S108", "S311", "S603", "S607", "S608", "B011"]
 # Sample data is random on purpose (not for security) and runs the app's own code.
 "scripts/**" = ["S311", "S603", "E501"]  # E501: the sample catalog is one row per line
+# The checks against the deployed site assert, like the tests.
+"smoke/**" = ["S101"]
 
 [tool.bandit]
 exclude_dirs = ["tests", ".venv"]

@@ -214,6 +214,8 @@ def test_request_ids(client):
 def test_health_checks(client, monkeypatch):
     assert client.get("/healthz").json() == {"status": "ok"}
     assert client.get("/readyz").json() == {"status": "ready"}
+    monkeypatch.setenv("RENDER_GIT_COMMIT", "1fe54a2" * 5)  # on Render: the commit it runs, for the deploy job
+    assert client.get("/healthz").json() == {"status": "ok", "version": "1fe54a2" * 5}
 
     class DeadEngine:
         def connect(self):

@@ -25,12 +25,19 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0  # the migration check compares with the base branch
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: "3.12"
       - run: pip install --require-hashes -r requirements-dev.txt
       - name: Ruff (lint)
         run: ruff check backend scripts tests smoke
+      - name: Migrations form one straight line (no two PRs both adding "the next" migration)
+        env:
+          BASE: ${{ github.base_ref }}
+        run: |
+          if [ -n "$BASE" ]; then python scripts/check_migrations.py --base "origin/$BASE"
+          else python scripts/check_migrations.py; fi
       - name: Bandit (security lint)
         run: bandit -q -c pyproject.toml -r backend scripts
       - name: pip-audit (known vulnerabilities in the locked dependencies)
@@ -70,6 +77,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0  # diff-cover compares with the base branch
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: "3.12"
@@ -78,9 +86,18 @@ jobs:
           node-version: "24"  # the frontend's unit tests (node --test), run from the Python suite
       - run: pip install --require-hashes -r requirements-dev.txt
       - name: Unit, API, security, migration and concurrency tests (with coverage)
+        run: coverage run --source=backend -m pytest -q
+      - name: Coverage floor (fail_under in pyproject.toml)
+        run: coverage report --skip-covered --sort=cover
+      - name: Lines this pull request changes are covered by tests (diff-cover, 80%)
+        # Once is enough: the SQLite run. New code without a test that runs it fails here, even when the overall
+        # number stays above the floor.
+        if: github.event_name == 'pull_request' && matrix.database == 'sqlite'
+        env:
+          BASE: ${{ github.base_ref }}
         run: |
-          coverage run --source=backend -m pytest -q
-          coverage report --skip-covered --sort=cover
+          coverage xml -o coverage.xml
+          diff-cover coverage.xml --compare-branch="origin/$BASE" --fail-under=80
       - name: Load and concurrency against a 3-worker server
         run: pytest -q -m stress -s
 

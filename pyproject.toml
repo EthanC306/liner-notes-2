@@ -26,3 +26,8 @@ exclude_dirs = ["tests", ".venv"]
 [tool.coverage.run]
 branch = true
 omit = ["backend/migrations/*"]
+
+[tool.coverage.report]
+# The floor for the whole backend. It was 89% when this was set (2026-12-18): raise it as coverage grows, never
+# lower it to get a PR through. CI also requires 80% of the lines a PR changes to be covered (diff-cover).
+fail_under = 87

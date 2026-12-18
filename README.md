@@ -397,6 +397,10 @@ One-time setup:
    * **Health Check Path:** `/healthz`.
    * **Deploy Hook:** copy the URL. Treat it like a password: anyone who has it can start a deploy.
    * **Environment:** `PUBLIC_URL` set to the site's `https://` address.
+   * **Keep the database.** A Render service's own filesystem is wiped on every deploy, restart and (on the free
+     plan) spin-down, and the image's default database is a SQLite file on it. So either set `DATABASE_URL` to a
+     Render Postgres database's Internal URL (a `postgres://` URL works as is), or, on a paid instance, add a
+     Disk mounted at `/data`. Without one of these, every account and upload disappears on the next deploy.
 2. **GitHub → the repo → Settings → Secrets and variables → Actions:**
    * Secret `RENDER_DEPLOY_HOOK_URL`: the deploy hook URL.
    * Variable `RENDER_URL`: the same `https://` address as `PUBLIC_URL`, with no `/` at the end.

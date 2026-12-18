@@ -200,10 +200,10 @@ def test_policy_uses_context():
 
 
 def test_policy_counts_code_points_after_normalization():
-    # 15 code points as typed, but 12 once NFKC has composed each "e" + combining accent into "é".
-    decomposed = "cafe\u0301" * 3
-    assert len(decomposed) == 15 and len(security.normalize_password(decomposed)) == 12
-    with pytest.raises(security.PasswordPolicyError):
+    # 9 code points as typed, but 7 once NFKC has composed each "e" + combining accent into "é".
+    decomposed = "re\u0301sume\u0301s"
+    assert len(decomposed) == 9 and len(security.normalize_password(decomposed)) == 7
+    with pytest.raises(security.PasswordPolicyError, match="at least 8"):
         security.validate_new_password(decomposed)
 
 
@@ -225,7 +225,7 @@ def test_policy_never_crashes(password):
         out = security.validate_new_password(password, context=["someone@example.com", "Some One"])
     except security.PasswordPolicyError:
         return
-    assert 15 <= len(out) <= 256
+    assert security.MIN_PASSWORD_LENGTH <= len(out) <= security.MAX_PASSWORD_LENGTH
 
 
 # ---------- input cleaning ----------

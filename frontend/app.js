@@ -13,7 +13,7 @@
 const { esc, md, spotifyErrorMessage, resetTokenFrom } = window.LinerNotes;
 const $ = (sel, root = document) => root.querySelector(sel);
 const fmt = (n) => Number(n).toLocaleString();
-const MIN_PASSWORD = 15;  // security.MIN_PASSWORD_LENGTH. The server enforces it; this only warns sooner.
+const MIN_PASSWORD = 8;  // security.MIN_PASSWORD_LENGTH. The server enforces it; this only warns sooner.
 
 // Whoever is logged in, as /api/me describes them ({name, email, is_guest, is_demo, share_code, ...}), or null.
 let me = null;

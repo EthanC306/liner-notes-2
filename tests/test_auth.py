@@ -80,8 +80,8 @@ def test_plain_cookie_name_is_ignored_over_https(client):
 
 
 @pytest.mark.parametrize("password,why", [
-    ("short", "15"),
-    ("fourteen chars", "15"),  # 14
+    ("short", "8"),
+    ("seven c", "8"),  # 7
     ("x" * 257, "256"),
     ("passwordpassword", "common"),
     ("Password12345678!", "common"),  # padding around a common word

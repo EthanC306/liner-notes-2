@@ -157,7 +157,9 @@ def burn_password_check(password: str) -> None:
 # ---------------------------------------------------------------------------------------------------------------
 # Password policy (NIST SP 800-63B-4 §3.1.1.2, final July 2025)
 # ---------------------------------------------------------------------------------------------------------------
-# * Passwords are the only factor here, so new ones need at least 15 characters (counted as Unicode code points).
+# * New passwords need at least 8 characters (counted as Unicode code points). NIST asks for 15 when the password
+#   is the only factor, as it is here, and 8 when it's one of several; we chose 8 so passwords are easier to pick.
+#   The common-password and pattern screening below matters more at this length.
 # * At least 64 must be allowed; we allow 256. Any characters are fine, spaces included.
 # * No composition rules ("one digit, one symbol") and no forced periodic changes: NIST says SHALL NOT.
 # * New passwords are screened against values that are commonly used or expected: a blocklist of common
@@ -165,7 +167,7 @@ def burn_password_check(password: str) -> None:
 #   only a few distinct characters, keyboard and alphabet runs, and context words (the service name, the
 #   user's email and name).
 # The rules apply only when a password is set. Existing passwords still log in, whatever their length.
-MIN_PASSWORD_LENGTH = 15
+MIN_PASSWORD_LENGTH = 8
 MAX_PASSWORD_LENGTH = 256
 
 

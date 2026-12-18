@@ -219,3 +219,15 @@ def test_spotify_export_lines_are_only_real_track_uris(client):
     r = client.post("/api/actions/export", json={"tracks": tracks})
     assert r.status_code == 200
     assert "evil" not in r.text and "spotify:track:" + "a" * 22 in r.text
+
+
+def test_missing_tools_skip_locally_but_fail_in_ci(monkeypatch):
+    import pytest
+    from _pytest.outcomes import Failed, Skipped
+    from helpers import skip_or_fail
+    monkeypatch.delenv("CI", raising=False)
+    with pytest.raises(Skipped):
+        skip_or_fail("no chromium")
+    monkeypatch.setenv("CI", "true")
+    with pytest.raises(Failed):
+        skip_or_fail("no chromium")

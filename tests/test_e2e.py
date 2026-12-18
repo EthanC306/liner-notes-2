@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import sqlite3
 import time
@@ -25,10 +26,15 @@ import uuid
 import pytest
 
 from conftest import PASSWORD, ROOT
-from helpers import live_server
+from helpers import live_server, skip_or_fail
 
 pytestmark = pytest.mark.e2e
-playwright_api = pytest.importorskip("playwright.sync_api")
+try:
+    import playwright.sync_api as playwright_api
+except ImportError as _e:  # a laptop without Playwright skips this file; CI fails it
+    if os.environ.get("CI"):
+        raise
+    pytest.skip(f"Playwright isn't installed ({_e})", allow_module_level=True)
 
 NEW_PASSWORD = "copper lantern beside the slow river"
 PAGES = ["/home", "/stats/top", "/stats/time", "/stats/decades", "/stats/clock", "/habits/ghosts", "/habits/repeats",
@@ -55,7 +61,7 @@ def browser():
         try:
             b = p.chromium.launch()
         except Exception as e:  # browser not downloaded
-            pytest.skip(f"Chromium isn't available ({e.__class__.__name__}); run `playwright install chromium`")
+            skip_or_fail(f"Chromium isn't available ({e.__class__.__name__}); run `playwright install chromium`")
         yield b
         b.close()
 

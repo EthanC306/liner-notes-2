@@ -205,8 +205,8 @@ def test_an_upload_to_an_account_erased_meanwhile_gets_a_clean_409(client, user,
         pid = s.scalar(select(Account.profile_id).where(Account.email == user["email"]))
     real_parse = main.parse_export
 
-    def parse_then_erase(blobs):
-        parsed = real_parse(blobs)
+    def parse_then_erase(blobs, *args):
+        parsed = real_parse(blobs, *args)
         with SessionLocal() as s:
             delete_profile(s, pid)
             s.commit()
@@ -230,8 +230,8 @@ def test_an_upload_to_an_erased_account_never_lands_in_a_newer_profile(client, u
     real_parse = main.parse_export
     newcomer = {}
 
-    def parse_then_erase_then_someone_new(blobs):
-        parsed = real_parse(blobs)
+    def parse_then_erase_then_someone_new(blobs, *args):
+        parsed = real_parse(blobs, *args)
         with SessionLocal() as s:
             delete_profile(s, pid)
             s.commit()

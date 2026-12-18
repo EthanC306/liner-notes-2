@@ -213,8 +213,9 @@ async def _read_upload(request: Request) -> tuple[list[tuple[str, bytes]], str]:
 
 def _ingest(request: Request, response: Response, s, current: Auth | None, blobs: list, name: str) -> dict:
     s.commit()  # end the read transaction from the session lookup: parsing can take a while
+    skipped: list[str] = []
     try:
-        plays, playlist_tracks, extended = parse_export(blobs)
+        plays, playlist_tracks, extended = parse_export(blobs, skipped)
     except ExportError as e:
         raise HTTPException(400, str(e)) from None
     blobs.clear()  # parse_export already let each raw file go as it was read; make sure none are left
@@ -236,7 +237,7 @@ def _ingest(request: Request, response: Response, s, current: Auth | None, blobs
         recommend.answers.forget(profile.id)
     enrich.schedule(profile.id)
     return {"name": profile.name, "plays_parsed": len(plays), "playlist_tracks": len(playlist_tracks),
-            "extended": bool(profile.has_extended), "new_profile": created}
+            "extended": bool(profile.has_extended), "new_profile": created, "skipped_files": skipped}
 
 
 @app.post("/api/upload", max_body_size=settings.max_upload_bytes,

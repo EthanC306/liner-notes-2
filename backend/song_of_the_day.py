@@ -30,15 +30,13 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 
 from sqlalchemy import select
-from sqlalchemy.dialects.postgresql import insert as pg_insert
-from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
 
 import recommend
 import spotify
 import stats
 from config import settings
-from db import Play, PlaylistTrack, RecentPlay, SongOfTheDay, SpotifySnapshot, utcnow
+from db import Play, PlaylistTrack, RecentPlay, SongOfTheDay, SpotifySnapshot, dialect_insert, utcnow
 
 log = logging.getLogger("linernotes.song_of_the_day")
 
@@ -155,7 +153,7 @@ def _save(s, pid: int, day: date, found: dict) -> SongOfTheDay | None:
     """Save the day's pick unless the day already has one (another tab got there first), then return whichever pick
     the day now has. None if the profile was erased meanwhile."""
     table = SongOfTheDay.__table__
-    insert = (pg_insert if s.get_bind().dialect.name == "postgresql" else sqlite_insert)(table)
+    insert = dialect_insert(s, table)
     try:
         s.execute(insert.values(**found, profile_id=pid, day=day, created_at=utcnow()).on_conflict_do_nothing())
         s.commit()

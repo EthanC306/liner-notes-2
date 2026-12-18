@@ -34,8 +34,6 @@ from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Str
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import case, delete, func, insert, select, text
-from sqlalchemy.dialects.postgresql import insert as pg_insert
-from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from starlette.datastructures import UploadFile
 from starlette.exceptions import HTTPException as StarletteHTTPException
@@ -56,8 +54,8 @@ import stats
 import swipe
 from config import DEMO_FRIEND, DEMO_LISTENER, FRONTEND, ROOT, settings
 from db import (Account, AuthSession, LocalTag, Mixtape, Play, PlaylistTrack, Profile, RecentPlay, SessionLocal,
-                SongOfTheDay, SpotifyLogin, SpotifySnapshot, Swipe, delete_profile, engine, init_db, lock_profile,
-                utcnow)
+                SongOfTheDay, SpotifyLogin, SpotifySnapshot, Swipe, delete_profile, dialect_insert, engine, init_db,
+                lock_profile, utcnow)
 from parser import ExportError, parse_export
 from sessions import Auth, current_profile, get_db, optional_auth, writable_profile
 from validation import clean_text, track_uri
@@ -166,10 +164,6 @@ def _write_lock(s, profile: Profile) -> None:
 
 
 # ---------- uploads ----------
-def _insert_ignoring_duplicates(model):
-    return (pg_insert if engine.dialect.name == "postgresql" else sqlite_insert)(model)
-
-
 def store_history(s, profile: Profile, plays: list[dict], playlist_tracks: list[dict], extended: bool) -> int:
     """Merge parsed history into a profile; the caller commits. Plays are deduplicated on (time, track, artist),
     so uploading an export twice, or adding extended history later, merges cleanly. Playlists are a snapshot of
@@ -181,7 +175,7 @@ def store_history(s, profile: Profile, plays: list[dict], playlist_tracks: list[
     profile.has_extended = bool(profile.has_extended or extended)
     count = select(func.count()).select_from(Play).where(Play.profile_id == profile.id)
     before = s.scalar(count)  # counted under the write lock, so no other upload can change it in between
-    add_plays = _insert_ignoring_duplicates(Play).on_conflict_do_nothing(
+    add_plays = dialect_insert(s, Play).on_conflict_do_nothing(
         index_elements=["profile_id", "played_at", "track", "artist"])
     for chunk in _chunks(plays, INSERT_BATCH):
         s.execute(add_plays, [{**p, "profile_id": profile.id} for p in chunk])

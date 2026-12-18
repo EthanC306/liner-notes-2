@@ -4,6 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Liner Notes</title>
+  <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
   <meta name="referrer" content="no-referrer">
   <link rel="preload" href="/static/vendor/fonts/fraunces-latin-opsz-normal.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="/static/styles.css">
@@ -11,7 +12,7 @@
 <body>
   <!-- Landing / upload -->
   <section id="landing" class="landing">
-    <h1 class="corner-title">Liner Notes</h1>
+    <h1 class="corner-title"><img class="brand-mark" src="/static/logo.svg" alt="" width="200" height="200">Liner Notes</h1>
     <nav class="corner-auth" aria-label="Account">
       <button class="btn auth-btn" id="login-btn" type="button">Log in</button>
       <button class="btn auth-btn" id="landing-signup-btn" type="button">Sign up</button>
@@ -128,7 +129,7 @@
   <!-- App -->
   <div id="app" class="app" hidden>
     <aside class="sidebar">
-      <a class="side-logo" href="/home" data-link>Liner Notes</a>
+      <a class="side-logo" href="/home" data-link><img class="brand-mark" src="/static/logo.svg" alt="" width="200" height="200">Liner Notes</a>
       <nav class="side-nav" id="side-nav" aria-label="Sections"></nav>
       <button class="side-chat" id="chat-open-side" type="button">Ask your data</button>
       <a class="side-exit" href="/" data-link>&larr; Main page</a>

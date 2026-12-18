@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import logging
 import mimetypes
+import os
 import threading
 from collections.abc import Iterator, Sequence
 from contextlib import asynccontextmanager
@@ -130,8 +131,11 @@ def _chunks(rows: Sequence, size: int) -> Iterator[Sequence]:
 # ---------- health ----------
 @app.get("/healthz", include_in_schema=False)
 def healthz():
-    """Liveness: the process is up and answering."""
-    return {"status": "ok"}
+    """Liveness: the process is up and answering. On Render it also names the commit it runs (RENDER_GIT_COMMIT),
+    so the deploy job in CI can wait until the commit it deployed is the one answering. The repo is public, so the
+    commit gives nothing away."""
+    version = os.environ.get("RENDER_GIT_COMMIT")
+    return {"status": "ok", "version": version} if version else {"status": "ok"}
 
 
 @app.get("/readyz", include_in_schema=False)

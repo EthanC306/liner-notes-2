@@ -53,7 +53,11 @@ h3 { font-size: 1.15rem; }
 .landing-inner { max-width: 620px; width: 100%; }
 .landing { position: relative; }
 .corner-title { position: absolute; top: 20px; left: clamp(16px, 4vw, 48px); margin: 0;
-  font-size: 1.6rem; font-weight: 900; letter-spacing: -.03em; }
+  font-size: 1.6rem; font-weight: 900; letter-spacing: -.03em; display: flex; align-items: center; gap: .3em; }
+/* The logo's open book fills the middle ~60% of its square, so it's drawn larger than the text and pulled in with
+   negative margins; the faint shadow keeps its cream pages from melting into the cream background. */
+.brand-mark { width: 1.9em; height: 1.9em; margin: -.45em -.15em -.45em -.2em; flex: none;
+  filter: drop-shadow(0 1px 1px rgba(29, 26, 22, .35)); }
 .corner-auth { position: absolute; top: 20px; right: clamp(16px, 4vw, 48px); display: flex; gap: 10px; }
 .auth-btn { background: #fff; color: #1d1a16; border-color: var(--rule); }
 .auth-btn:hover { background: #f1f1f1; color: #1d1a16; }
@@ -249,7 +253,8 @@ td.rank { font-family: var(--mono); color: var(--ink-2); width: 2.5rem; }
 .app[hidden] { display: none; }
 .sidebar { position: sticky; top: 0; height: 100vh; display: flex; flex-direction: column; gap: 28px;
   padding: 26px 14px 20px; background: var(--paper-2); }
-.side-logo { font-size: 1.45rem; font-weight: 900; letter-spacing: -.03em; color: var(--ink); text-decoration: none; padding: 0 10px; }
+.side-logo { font-size: 1.35rem; font-weight: 900; letter-spacing: -.03em; color: var(--ink); text-decoration: none; padding: 0 4px;
+  display: flex; align-items: center; gap: .3em; white-space: nowrap; }
 .side-nav { display: grid; gap: 2px; }
 .side-nav a { font-family: var(--mono); font-size: .85rem; color: var(--ink-2); text-decoration: none;
   padding: 9px 10px; border-radius: 3px; }

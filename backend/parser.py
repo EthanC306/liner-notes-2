@@ -171,17 +171,25 @@ def _iter_json_files(filename: str, data: bytes, budget: _Budget):
         raise damaged from None
 
 
-def parse_export(files: list[tuple[str, bytes]]):
+def parse_export(files: list[tuple[str, bytes]], skipped: list[str] | None = None):
     """Returns (plays, playlist_tracks, has_extended). Raises ExportError with a message for the user.
+
+    In a multi-file upload, files that aren't .json or .zip (like Spotify's ReadMe PDF) and empty ones are left
+    out, and their names are appended to `skipped` if given. A single-file upload still gets the error.
 
     Takes the files out of `files` as it reads them, so each raw file can be freed as soon as it's parsed instead
     of all of them staying in memory until the end. A full export is ~100 MB of JSON, and the small hosts this runs
     on have 512 MB in all."""
     budget = _Budget(settings.max_total_json_bytes, settings.max_plays_per_upload, settings.max_playlist_tracks)
     out = _Parsed()
+    several = len(files) > 1
     files.reverse()  # pop() from the end, in the order given
     while files:
         fname, raw = files.pop()
+        if several and (not raw or not fname.lower().endswith((".json", ".zip"))):
+            if skipped is not None:
+                skipped.append(fname or "(unnamed file)")
+            continue
         for name, content in _iter_json_files(fname, raw, budget):
             try:
                 obj = json.loads(content, parse_constant=_reject_constant)

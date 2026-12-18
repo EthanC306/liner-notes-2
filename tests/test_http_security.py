@@ -202,6 +202,12 @@ def test_app_pages_and_unknown_sections(client):
     assert "<script>alert(1)</script>" not in r.text  # the page is static; nothing from the URL is echoed
 
 
+def test_guess_pages_load_on_refresh(client):
+    for path in ("/guess", "/guess/artists"):
+        r = client.get(path)
+        assert r.status_code == 200 and r.headers["content-type"].startswith("text/html"), path
+
+
 # ---------- request IDs ----------
 def test_request_ids(client):
     assert client.get("/healthz", headers={"X-Request-ID": "abc-123.x_y"}).headers["x-request-id"] == "abc-123.x_y"

@@ -427,6 +427,16 @@ Without Last.fm, real uploads won't have genres, recommendations, or the genre h
 has its metadata seeded). Without `ANTHROPIC_API_KEY`, the summary uses a template, recommendations show
 similarity reasons instead of AI-written explanations, and the "Ask your data" chat is off.
 
+### Spotify: a plain error page after Connect
+
+If the address bar still says `accounts.spotify.com`, Spotify has not reached the app's callback. Check that
+`SPOTIFY_CLIENT_ID` is for the same Spotify Dashboard app as the redirect URI, and register the exact
+`https://<your-public-host>/api/spotify/callback` URI there (no trailing slash, query, or fragment).
+In Render, set `PUBLIC_URL` to that HTTPS site origin. Leave `SPOTIFY_REDIRECT_URI` unset to use the
+default callback, or set it to the exact registered URI for that same origin. For local development, use
+`http://127.0.0.1:8000` rather than `localhost`. See Spotify's
+[redirect URI troubleshooting](https://developer.spotify.com/documentation/web-api/concepts/redirect_uri).
+
 ## Tests
 
 ```bash

@@ -93,6 +93,27 @@ def _redirect_uri(request: Request) -> str | None:
     return f"{base}{CALLBACK_PATH}" if base else None
 
 
+def _redirect_problem(redirect_uri: str) -> str | None:
+    """Reject locally detectable callback problems before sending the browser to Spotify."""
+    try:
+        parts = urlsplit(redirect_uri)
+        callback_origin = (parts.scheme, parts.hostname, parts.port or {"https": 443, "http": 80}.get(parts.scheme))
+        public = urlsplit(settings.public_url or "")
+        public_origin = (public.scheme, public.hostname, public.port or {"https": 443, "http": 80}.get(public.scheme))
+    except ValueError:
+        return "Set SPOTIFY_REDIRECT_URI to a valid callback URL."
+    if (not parts.hostname or parts.scheme not in ("https", "http") or parts.username is not None
+            or parts.path != CALLBACK_PATH or "?" in redirect_uri or "#" in redirect_uri
+            or any(ch.isspace() for ch in redirect_uri)):
+        return f"Set SPOTIFY_REDIRECT_URI to the site URL followed by {CALLBACK_PATH}, with no query or fragment."
+    if parts.hostname == "localhost" or (parts.scheme == "http" and parts.hostname not in ("127.0.0.1", "::1")
+                                         and not settings.is_test):
+        return "Spotify needs HTTPS, or a loopback IP such as http://127.0.0.1:8000 for local development."
+    if settings.is_production and (parts.scheme != "https" or callback_origin != public_origin):
+        return "Set SPOTIFY_REDIRECT_URI to the HTTPS PUBLIC_URL followed by the Spotify callback path."
+    return None
+
+
 def safe_image_url(url: object) -> str | None:
     """The URL if it's an https image on a CDN the page may load from; otherwise None.
 
@@ -746,6 +767,8 @@ def start(request: Request, response: Response, current: Auth | None = Depends(o
     redirect_uri = _redirect_uri(request)
     if not settings.spotify_configured or redirect_uri is None:
         raise HTTPException(503, "Spotify isn't set up on this server (SPOTIFY_CLIENT_ID / SPOTIFY_CLIENT_SECRET).")
+    if not settings.spotify_fake and (problem := _redirect_problem(redirect_uri)):
+        raise HTTPException(503, f"Spotify connection isn't set up correctly. {problem}")
     profile_id = current.profile.id if current is not None and not current.profile.is_demo else None
     state, nonce = security.new_token(), security.new_token()
     verifier, challenge = security.pkce_pair()
@@ -763,7 +786,19 @@ def start(request: Request, response: Response, current: Auth | None = Depends(o
         "redirect_uri": redirect_uri, "state": state, "code_challenge_method": "S256", "code_challenge": challenge})}
 
 
-@router.get("/callback", dependencies=[Depends(ratelimit.by_ip("spotify"))])
+def _limit_callback(request: Request) -> None:
+    # This is a top-level browser navigation, not a fetch. Preserve the same limit
+    # but return to the app rather than stranding the listener on a raw API error.
+    try:
+        ratelimit.check("spotify", ratelimit.client_key(request))
+    except HTTPException as exc:
+        if exc.status_code != 429:
+            raise
+        headers = {**(exc.headers or {}), "Location": "/?spotify_error=rate_limited"}
+        raise HTTPException(303, headers=headers) from None
+
+
+@router.get("/callback", dependencies=[Depends(_limit_callback)])
 def callback(request: Request, state: str = "", code: str = "", error: str = "",
              current: Auth | None = Depends(optional_auth), s=Depends(get_db)):
     def back(path: str, **query) -> RedirectResponse:

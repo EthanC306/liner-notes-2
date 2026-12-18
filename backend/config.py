@@ -43,6 +43,15 @@ def _str(name: str, default: str | None = None) -> str | None:
     return _raw(name) or default
 
 
+def _database_url(url: str) -> str:
+    """Hosts like Render, Heroku and Neon hand out postgres:// or postgresql:// URLs. SQLAlchemy reads those as the
+    psycopg2 driver, which isn't installed (we ship psycopg 3), so point them at psycopg. Other URLs pass through."""
+    for prefix in ("postgres://", "postgresql://"):
+        if url.startswith(prefix):
+            return "postgresql+psycopg://" + url[len(prefix):]
+    return url
+
+
 def _bool(name: str, default: bool) -> bool:
     value = _raw(name)
     if value is None:
@@ -231,7 +240,7 @@ def load_settings() -> Settings:
     default_db = f"sqlite:///{BACKEND / 'linernotes.db'}"
     return Settings(
         env=env,
-        database_url=_str("DATABASE_URL", default_db),
+        database_url=_database_url(_str("DATABASE_URL", default_db)),
         public_url=public_url,
         allowed_hosts=allowed,
         session_idle_days=_int("SESSION_IDLE_DAYS", 30, lo=1, hi=365),

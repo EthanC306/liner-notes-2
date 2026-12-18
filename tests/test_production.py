@@ -94,6 +94,18 @@ def test_allowed_in_production(production, env):
     config.load_settings()
 
 
+@pytest.mark.parametrize("given, expected", [
+    ("postgres://u:p@db.example:5432/ln", "postgresql+psycopg://u:p@db.example:5432/ln"),
+    ("postgresql://u:p@db.example/ln", "postgresql+psycopg://u:p@db.example/ln"),
+    ("postgresql+psycopg://u:p@db.example/ln", "postgresql+psycopg://u:p@db.example/ln"),
+    ("sqlite:////data/linernotes.db", "sqlite:////data/linernotes.db"),
+])
+def test_hosted_postgres_urls_use_psycopg(production, monkeypatch, given, expected):
+    """Render and friends hand out postgres:// URLs; SQLAlchemy would read them as psycopg2, which isn't installed."""
+    monkeypatch.setenv("DATABASE_URL", given)
+    assert config.load_settings().database_url == expected
+
+
 def test_local_http_production_is_not_https_only(production):
     production.setenv("PUBLIC_URL", "http://localhost:8000")
     assert not config.load_settings().https_only

@@ -1,0 +1,36 @@
+# House rules for pull requests (scripts/pr_rules.py): app changes come with a test, and no test is skipped or
+# deleted to get green. Separate from ci.yml so adding a label re-checks only this, not the whole suite.
+# Escape hatches are labels a human adds: no-test-needed, test-change-approved.
+name: PR rules
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled, edited]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-rules-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  rules:
+    name: PR rules (tests with every change, no skipped tests)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Check
+        # Labels and the description go in through the environment, never into the script's text, so nothing in
+        # them can run as shell.
+        env:
+          BASE: ${{ github.base_ref }}
+          PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: python scripts/pr_rules.py --base "origin/$BASE"

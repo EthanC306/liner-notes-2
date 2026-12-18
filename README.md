@@ -454,6 +454,14 @@ page's Markdown renderer, every API route checked for access control, migrations
 reset links, shared caches, per-profile caps), and a production-mode server checked from outside (cookies, HSTS,
 CSRF, host allowlist, body limits, and logs that hold no secrets).
 
+## Working with AI agents
+
+Bots work on this repo in parallel. Their rules are in [`AGENTS.md`](AGENTS.md) (also loaded by Claude Code
+through `CLAUDE.md`); a specialist guide for each area of the app is in [`.claude/agents/`](.claude/agents/), and
+[`docs/agents/README.md`](docs/agents/README.md) says which to assign. CI enforces the important rules: a test with
+every change, no skipped or deleted tests, a coverage floor, covered changed lines, and one straight line of
+migrations. Run `make ready` before pushing.
+
 ## Releases
 
 CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs lint, security lint and a dependency audit,
@@ -487,7 +495,8 @@ tests/     pytest suites (see Tests), frontend/ (node --test)
 smoke/     checks against the deployed site, run by CI after each deploy to Render
 requirements*.in  (what we depend on)  requirements*.txt (the hash-pinned locks)
 Dockerfile, docker-compose.yml, docker-entrypoint.sh, .env.example, SECURITY.md
-.github/   workflows/ (ci, release, codeql)  dependabot.yml
+.github/   workflows/ (ci, pr-rules, release, codeql)  dependabot.yml  pull_request_template.md
+AGENTS.md CLAUDE.md  .claude/agents/  docs/agents/   rules and specialist guides for AI agents
 ```
 
 ## Rediscovery Mixtape

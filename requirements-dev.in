@@ -8,6 +8,7 @@ hypothesis>=6.170
 playwright>=1.65  # browser tests (pytest -m e2e); then: playwright install chromium
 pgserver>=0.1.4  # a throwaway local Postgres for TEST_DATABASE_URL, no Docker needed
 coverage>=7.18
+diff-cover>=9.2  # CI: the lines a pull request changes must be covered by tests
 ruff>=0.17
 bandit>=1.9
 pip-audit>=2.10

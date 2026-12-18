@@ -14,15 +14,13 @@ from typing import Annotated, Literal
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select, union
-from sqlalchemy.dialects.postgresql import insert as pg_insert
-from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 import enrich
 import ratelimit
 import recommend
 import stats
 import taste
-from db import Play, Profile, RecentPlay, Swipe, lock_profile
+from db import Play, Profile, RecentPlay, Swipe, dialect_insert, lock_profile
 from sessions import current_profile, get_db, writable_profile
 from validation import clean_text
 
@@ -114,7 +112,7 @@ def swipe_route(body: SwipeIn, profile: Profile = Depends(writable_profile), s=D
     if s.scalar(select(func.count()).select_from(Swipe).where(Swipe.profile_id == profile.id)) >= MAX_SWIPES:
         raise HTTPException(409, f"You've swiped {MAX_SWIPES:,} songs, the most there can be.")
     genre = (stats._artist_genres(s, [artist]).get(artist) or [None])[0]
-    insert = (pg_insert if s.get_bind().dialect.name == "postgresql" else sqlite_insert)(Swipe)
+    insert = dialect_insert(s, Swipe)
     saved = s.execute(insert.values(
         profile_id=profile.id, track=track, artist=artist, album=clean_text(body.album, 300) or None,
         track_key=taste.track_key(artist, track), genre=genre[:100] if genre else None, direction=body.direction,

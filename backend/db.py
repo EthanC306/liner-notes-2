@@ -20,6 +20,12 @@ from sqlalchemy.orm import declarative_base, sessionmaker
 from config import settings
 
 
+def dialect_insert(s, model_or_table):
+    """An INSERT for the session's database, with the on_conflict_* methods (Postgres and SQLite have their own)."""
+    make = pg_insert if s.get_bind().dialect.name == "postgresql" else sqlite_insert
+    return make(model_or_table)
+
+
 def utcnow() -> datetime:
     """The current UTC time as a naive datetime, which is how every DateTime column stores it."""
     return datetime.now(UTC).replace(tzinfo=None)
@@ -373,7 +379,7 @@ def upsert(s, model, rows) -> None:
     by_key = {tuple(row[k] for k in keys): row for row in rows}  # Postgres can't update one row twice in a statement
     if not by_key:
         return
-    insert = (pg_insert if s.get_bind().dialect.name == "postgresql" else sqlite_insert)(table)
+    insert = dialect_insert(s, table)
     columns = [c for c in next(iter(by_key.values())) if c not in keys]
     s.execute(insert.on_conflict_do_update(index_elements=keys, set_={c: insert.excluded[c] for c in columns})
               if columns else insert.on_conflict_do_nothing(index_elements=keys), list(by_key.values()))
@@ -388,7 +394,7 @@ def reserve_slot(s, name: str, gap: timedelta) -> datetime:
     process's clock, so processes on different machines need synchronized clocks (NTP)."""
     pacing = UpstreamPacing.__table__
     now = utcnow()
-    insert = (pg_insert if s.get_bind().dialect.name == "postgresql" else sqlite_insert)(pacing)
+    insert = dialect_insert(s, pacing)
     s.execute(insert.values(name=name, next_at=now).on_conflict_do_nothing(index_elements=["name"]))
     s.execute(update(pacing).where(pacing.c.name == name).values(next_at=pacing.c.next_at))  # take the lock
     start = max(s.scalar(select(pacing.c.next_at).where(pacing.c.name == name)), now)

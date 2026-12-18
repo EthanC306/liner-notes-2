@@ -201,6 +201,28 @@ def test_sign_up_upload_and_open_every_page(tab):
     assert cookie["httpOnly"] and cookie["sameSite"] == "Lax"
 
 
+def test_dropping_more_files_after_the_history_is_in_uploads_them(tab):
+    """Once extended history is in, the drop box shows as done. Dropping files on it anyway used to be ignored
+    without a word (issue 16): now they upload and merge, and plays already stored are skipped."""
+    t = tab()
+    sign_up(t, email())
+    upload_sample(t)
+    t.goto("/")
+    t.page.wait_for_selector("#drop.locked")
+    t.page.evaluate("""() => {
+      const rows = [{ts: "2026-12-01T10:00:00Z", ms_played: 200000, master_metadata_track_name: "Brand New Song",
+                     master_metadata_album_artist_name: "Brand New Artist", master_metadata_album_album_name: "New"}];
+      const dt = new DataTransfer();
+      dt.items.add(new File([JSON.stringify(rows)], "Streaming_History_Audio_2026.json", {type: "application/json"}));
+      const ev = new DragEvent("drop", {dataTransfer: dt, bubbles: true, cancelable: true});
+      document.querySelector("#drop").dispatchEvent(ev);
+    }""")
+    playwright_api.expect(t.page.locator("#drop .drop-title")).to_have_text("1 file(s) ready")
+    with t.page.expect_response("**/api/upload") as done:
+        t.page.click("#upload-form button[type=submit]")
+    assert done.value.status == 200 and done.value.json()["plays_parsed"] == 1
+
+
 def test_song_of_the_day_card_explains_an_empty_day(tab):
     """The sidebar card on every page. This server has no Spotify keys, so it explains instead of picking."""
     t = tab()

@@ -336,11 +336,17 @@ async function initSpotify() {
 function initImport() {
   const drop = $("#drop"), input = $("#files");
   let picked = [];
-  const ready = () => (drop.querySelector("strong").textContent = `${picked.length} file(s) ready`);
+  // Files dropped on a locked box (history already in) still upload: they merge in and repeated plays are skipped.
+  // Dropping used to be ignored there without a word, which looked like the upload never ran.
+  const ready = () => {
+    if (drop.classList.contains("locked")) setDropLocked(false);
+    drop.querySelector("strong").textContent = `${picked.length} file(s) ready`;
+    $("#upload-status").textContent = me?.extended ? "New plays get added to your history; ones already in are skipped." : "";
+  };
   input.addEventListener("change", () => { picked = [...input.files]; ready(); });
   ["dragover", "dragenter"].forEach((e) => drop.addEventListener(e, (ev) => { ev.preventDefault(); drop.classList.add("over"); }));
   ["dragleave", "drop"].forEach((e) => drop.addEventListener(e, () => drop.classList.remove("over")));
-  drop.addEventListener("drop", (ev) => { ev.preventDefault(); if (!drop.classList.contains("locked")) { picked = [...ev.dataTransfer.files]; ready(); } });
+  drop.addEventListener("drop", (ev) => { ev.preventDefault(); picked = [...ev.dataTransfer.files]; if (picked.length) ready(); });
   // Locked (extended history already in): clicking doesn't open the file picker; Reset clears it, Cancel hides the offer.
   drop.addEventListener("click", (ev) => { if (drop.classList.contains("locked")) ev.preventDefault(); });
   drop.addEventListener("mouseleave", () => drop.classList.remove("dismissed"));
@@ -357,7 +363,6 @@ function initImport() {
   });
   $("#upload-form").addEventListener("submit", (ev) => {
     ev.preventDefault();
-    if (drop.classList.contains("locked")) return;
     if (!picked.length) { $("#upload-status").textContent = "Pick your export first."; return; }
     upload(picked);
   });

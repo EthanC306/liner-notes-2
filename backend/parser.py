@@ -172,10 +172,16 @@ def _iter_json_files(filename: str, data: bytes, budget: _Budget):
 
 
 def parse_export(files: list[tuple[str, bytes]]):
-    """Returns (plays, playlist_tracks, has_extended). Raises ExportError with a message for the user."""
+    """Returns (plays, playlist_tracks, has_extended). Raises ExportError with a message for the user.
+
+    Takes the files out of `files` as it reads them, so each raw file can be freed as soon as it's parsed instead
+    of all of them staying in memory until the end. A full export is ~100 MB of JSON, and the small hosts this runs
+    on have 512 MB in all."""
     budget = _Budget(settings.max_total_json_bytes, settings.max_plays_per_upload, settings.max_playlist_tracks)
     out = _Parsed()
-    for fname, raw in files:
+    files.reverse()  # pop() from the end, in the order given
+    while files:
+        fname, raw = files.pop()
         for name, content in _iter_json_files(fname, raw, budget):
             try:
                 obj = json.loads(content, parse_constant=_reject_constant)

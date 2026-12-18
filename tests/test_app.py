@@ -219,3 +219,11 @@ def test_spotify_export_lines_are_only_real_track_uris(client):
     r = client.post("/api/actions/export", json={"tracks": tracks})
     assert r.status_code == 200
     assert "evil" not in r.text and "spotify:track:" + "a" * 22 in r.text
+
+
+def test_dev_setup_pins_python_312():
+    import pathlib
+    root = pathlib.Path(__file__).resolve().parent.parent
+    assert (root / ".python-version").read_text().strip() == "3.12"
+    makefile = (root / "Makefile").read_text()
+    assert "python3.12" in makefile and "python3 -m venv" not in makefile

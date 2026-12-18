@@ -252,7 +252,9 @@ td.rank { font-family: var(--mono); color: var(--ink-2); width: 2.5rem; }
 .app-main { border-left: 3px solid var(--ink); min-width: 0; }
 .app[hidden] { display: none; }
 .sidebar { position: sticky; top: 0; height: 100vh; display: flex; flex-direction: column; gap: 28px;
-  padding: 26px 14px 20px; background: var(--paper-2); }
+  padding: 26px 14px 20px; overflow-y: auto; background: var(--paper-2); }
+.side-header { position: sticky; top: 0; z-index: 1; display: grid; gap: 8px; justify-items: start;
+  background: var(--paper-2); }
 .side-logo { font-size: 1.35rem; font-weight: 900; letter-spacing: -.03em; color: var(--ink); text-decoration: none; padding: 0 4px;
   display: flex; align-items: center; gap: .3em; white-space: nowrap; }
 .side-nav { display: grid; gap: 2px; }
@@ -260,20 +262,21 @@ td.rank { font-family: var(--mono); color: var(--ink-2); width: 2.5rem; }
   padding: 9px 10px; border-radius: 3px; }
 .side-nav a:hover { color: var(--ink); background: var(--paper); }
 .side-nav a.active { background: var(--ink); color: var(--paper); font-weight: 600; }
-.side-exit { margin-top: auto; font-family: var(--mono); font-size: .75rem; color: var(--ink-2); text-decoration: none; padding: 0 10px; }
-.side-exit:hover { color: var(--ink); }
+.side-exit { font-family: var(--mono); font-size: .75rem; color: var(--ink-2); text-decoration: none;
+  padding: 8px 10px; border-radius: 3px; white-space: nowrap; }
+.side-exit:hover { color: var(--ink); background: var(--paper); }
 .app .mast-title { font-size: clamp(1.8rem, 4vw, 2.6rem); }
 .data-asof { font-size: .72rem; margin: .4rem 0 0; }
 
 @media (max-width: 800px) {
   .app { grid-template-columns: minmax(0, 1fr); background: var(--paper); }
   .app-main { border-left: 0; }
-  .sidebar { height: auto; flex-direction: row; align-items: center; gap: 14px; padding: 10px 16px; z-index: 6;
-    border-bottom: 3px solid var(--ink); overflow-x: auto; }
+  .sidebar { height: auto; gap: 4px; padding: 6px 16px 10px; z-index: 6;
+    border-bottom: 3px solid var(--ink); overflow: visible; }
+  .side-header { position: static; display: flex; align-items: center; justify-content: space-between; }
   .side-logo { font-size: 1.1rem; padding: 0; white-space: nowrap; }
-  .side-nav { display: flex; }
+  .side-nav { display: flex; overflow-x: auto; }
   .side-nav a { padding: 6px 9px; white-space: nowrap; }
-  .side-exit { display: none; }
   .tabs { position: static; }
 }
 

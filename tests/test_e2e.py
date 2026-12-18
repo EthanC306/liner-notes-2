@@ -201,6 +201,36 @@ def test_sign_up_upload_and_open_every_page(tab):
     assert cookie["httpOnly"] and cookie["sameSite"] == "Lax"
 
 
+@pytest.mark.parametrize("viewport", [(1024, 540), (375, 667)], ids=["short-desktop", "phone"])
+def test_stats_can_return_to_main_page_with_song_of_the_day(tab, viewport):
+    t = tab()
+    width, height = viewport
+    t.page.set_viewport_size({"width": width, "height": height})
+    t.page.route("**/api/song-of-the-day?*", lambda route: route.fulfill(json={"pick": {
+        "track": "A Very Long Song Title That Wraps Several Times",
+        "artist": "An Artist with a Long Name", "album": "Another Long Name for the Album",
+        "url": "https://open.spotify.com/track/test",
+    }}))
+    sign_up(t, email())
+    upload_sample(t)
+    t.goto("/stats/top")
+    rendered(t, "/stats/top")
+
+    playwright_api.expect(t.page.locator("#side-sotd h3")).to_have_text("A Very Long Song Title That Wraps Several Times")
+    main_page = t.page.get_by_role("link", name="Main page")
+    playwright_api.expect(main_page).to_be_in_viewport(ratio=1)
+    if width <= 800:
+        # Swiping the sections must not swipe the main-page link out of view.
+        scrolled = t.page.locator("#side-nav").evaluate(
+            "(nav) => { nav.scrollLeft = nav.scrollWidth; return nav.scrollLeft }"
+        )
+        assert scrolled > 0
+        playwright_api.expect(main_page).to_be_in_viewport(ratio=1)
+    main_page.click()
+    t.page.wait_for_url(t.base + "/")
+    playwright_api.expect(t.page.locator("#landing")).to_be_visible()
+
+
 def test_dropping_more_files_after_the_history_is_in_uploads_them(tab):
     """Once extended history is in, the drop box shows as done. Dropping files on it anyway used to be ignored
     without a word (issue 16): now they upload and merge, and plays already stored are skipped."""

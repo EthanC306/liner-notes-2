@@ -201,6 +201,20 @@ def test_sign_up_upload_and_open_every_page(tab):
     assert cookie["httpOnly"] and cookie["sameSite"] == "Lax"
 
 
+def test_song_of_the_day_card_explains_an_empty_day(tab):
+    """The sidebar card on every page. This server has no Spotify keys, so it explains instead of picking."""
+    t = tab()
+    sign_up(t, email())
+    t.goto("/social/you")
+    card = playwright_api.expect(t.page.locator("#side-sotd"))
+    card.to_contain_text("Upload your streaming history")
+    t.goto("/")  # the import page
+    upload_sample(t)
+    t.goto("/stats/top")
+    card.to_be_visible()
+    card.to_contain_text("Spotify isn't set up on this server")
+
+
 def test_log_out_and_back_in(tab):
     t, address = tab(), email()
     sign_up(t, address)

@@ -23,7 +23,7 @@ import os
 import threading
 from collections.abc import Iterator, Sequence
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from typing import Annotated, Literal
 
 import starlette.formparsers
@@ -50,11 +50,12 @@ import ratelimit
 import recommend
 import security
 import sessions
+import song_of_the_day
 import spotify
 import stats
 from config import DEMO_FRIEND, DEMO_LISTENER, FRONTEND, ROOT, settings
 from db import (Account, AuthSession, LocalTag, Mixtape, Play, PlaylistTrack, Profile, RecentPlay, SessionLocal,
-                SpotifyLogin, SpotifySnapshot, delete_profile, engine, init_db, lock_profile, utcnow)
+                SongOfTheDay, SpotifyLogin, SpotifySnapshot, delete_profile, engine, init_db, lock_profile, utcnow)
 from parser import ExportError, parse_export
 from sessions import Auth, current_profile, get_db, optional_auth, writable_profile
 from validation import clean_text, track_uri
@@ -364,6 +365,11 @@ def _export_json(profile_id: int) -> Iterator[bytes]:
             "mixtapes": [{"title": m.title, "slug": m.slug, "created_at": _iso(m.created_at),
                           "tracks": json.loads(m.tracks)}
                          for m in s.scalars(select(Mixtape).where(Mixtape.profile_id == profile_id))],
+            "songs_of_the_day": [{"day": d.day.isoformat(), "track": d.track, "artist": d.artist, "album": d.album,
+                                  "track_id": d.track_id, "artist_id": d.artist_id, "album_id": d.album_id,
+                                  "image": d.image, "created_at": _iso(d.created_at)}
+                                 for d in s.scalars(select(SongOfTheDay).where(SongOfTheDay.profile_id == profile_id)
+                                                    .order_by(SongOfTheDay.day))],
         }
         buffer: list[str] = [json.dumps(head)[:-1]]  # the opening part, minus its closing brace
         size = len(buffer[0])
@@ -524,6 +530,19 @@ def recommendations(ai: bool = True, seed: list[str] = Query(default=[]), genre:
         ratelimit.check("ai", f"profile:{profile.id}")
     seeds = [x for x in (clean_text(v, 300) for v in seed[:12]) if x]
     return recommend.recommend(s, profile.id, ai, seeds=seeds, genre=clean_text(genre, 100) or None)
+
+
+@app.get("/api/song-of-the-day")
+def song_of_the_day_route(day: Annotated[date | None, Query(alias="date")] = None,
+                          profile: Profile = Depends(current_profile), s=Depends(get_db)):
+    """Today's song of the day. `date`: the browser's local date (YYYY-MM-DD), which is never more than a day from
+    the server's UTC date in any time zone; without it, the UTC date."""
+    today = utcnow().date()
+    day = day or today
+    if abs(day - today) > timedelta(days=1):
+        raise HTTPException(422, "The date must be today's date where you are.")
+    ratelimit.check("lookup", f"profile:{profile.id}")  # the first visit of a day may ask Spotify
+    return song_of_the_day.for_day(s, profile.id, day)
 
 
 @app.get("/api/summary")

@@ -32,7 +32,7 @@ playwright_api = pytest.importorskip("playwright.sync_api")
 
 NEW_PASSWORD = "copper lantern beside the slow river"
 PAGES = ["/home", "/stats/top", "/stats/time", "/stats/decades", "/stats/clock", "/habits/ghosts", "/habits/repeats",
-         "/habits/love", "/habits/cleanup", "/explore/discover", "/explore/mixtape", "/explore/local",
+         "/habits/love", "/habits/cleanup", "/explore/discover", "/explore/mixtape", "/explore/local", "/swipe/songs",
          "/social/compare", "/social/you"]
 WATCH = """
 window.__csp = [];

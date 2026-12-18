@@ -468,3 +468,35 @@ td.rank { font-family: var(--mono); color: var(--ink-2); width: 2.5rem; }
 .guess-score span { font-family: var(--mono); color: var(--ink-2); }
 .guess-list li.miss b { color: var(--ink-2); }
 .guess-list li.hit b { color: var(--accent); }
+
+/* Swipe: one song card at a time. The "Like" / "Pass" stamps fade in as the card is dragged (--like / --pass). */
+.swipe { max-width: 420px; margin: 8px auto 0; display: grid; gap: 16px; }
+.swipe-stage { display: grid; }
+.swipe-stage > * { grid-area: 1 / 1; }
+.swipe-card { position: relative; background: var(--paper-2); border: 1px solid var(--rule); border-top: 3px solid var(--ink);
+  border-radius: 4px; padding: 26px 22px 24px; text-align: center; touch-action: pan-y; user-select: none; cursor: grab;
+  transition: transform .2s ease-out, opacity .2s ease-out; }
+.swipe-card.dragging { transition: none; cursor: grabbing; }
+.swipe-card img { pointer-events: none; -webkit-user-drag: none; }
+.swipe-card.out-like { transform: translateX(120%) rotate(14deg); opacity: 0; }
+.swipe-card.out-pass { transform: translateX(-120%) rotate(-14deg); opacity: 0; }
+.swipe-under { transform: translateY(10px) scale(.95); opacity: .55; pointer-events: none; }
+.swipe-art { width: min(220px, 60vw); aspect-ratio: 1; margin: 0 auto 18px; display: grid; }
+.swipe-art .avatar.xl, .swipe-img { width: 100%; height: 100%; border-radius: 3px; font-size: 3.5rem; }
+.swipe-img { object-fit: cover; border: 1px solid var(--rule); }
+.swipe-track { font-size: clamp(1.4rem, 3vw, 1.9rem); font-weight: 900; letter-spacing: -.01em; margin: 4px 0 4px;
+  overflow-wrap: anywhere; }
+.swipe-artist { font-style: italic; color: var(--ink-2); margin: 0 0 12px; overflow-wrap: anywhere; }
+.swipe-stamp { position: absolute; top: 16px; z-index: 1; font: 600 .8rem/1 var(--mono); text-transform: uppercase;
+  letter-spacing: .16em; padding: 6px 10px; border: 2px solid currentColor; border-radius: 3px; pointer-events: none;
+  background: var(--paper); }
+.swipe-stamp.like { left: 16px; color: var(--accent); transform: rotate(-8deg); opacity: var(--like, 0); }
+.swipe-stamp.pass { right: 16px; color: var(--c4); transform: rotate(8deg); opacity: var(--pass, 0); }
+.swipe-actions { display: flex; justify-content: center; gap: 12px; }
+.swipe-actions .btn { min-width: 128px; padding: 11px 18px; font-size: .9rem; }
+.swipe-actions .swipe-pass:hover { background: var(--c4); border-color: var(--c4); color: var(--paper); }
+.swipe-hint, .swipe-tally { text-align: center; margin: 0; }
+.swipe-empty + .swipe-tally { margin-top: 12px; }
+.swipe-empty h3 { font-size: 1.4rem; color: var(--ink); margin-bottom: .3em; }
+.swipe-empty p { max-width: 46ch; margin: 0 auto; }
+@media (prefers-reduced-motion: reduce) { .swipe-card { transition: none; } }

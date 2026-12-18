@@ -52,6 +52,19 @@ def test_minimal_production_settings(production):
     assert not s.spotify_fake and not s.claude_local
 
 
+def test_upload_defaults_fit_a_512_mb_host(production):
+    """Render's free plan has 512 MB. A 64 MB file, a 256 MB upload or two exports parsed at once ran it out of
+    memory (#47, #28); at these defaults one upload peaks around 410 MB. A real full export still fits: about
+    100 MB of JSON, no file over ~12.3 MB."""
+    mib = 1024 * 1024
+    s = config.load_settings()
+    assert s.max_concurrent_uploads == 1
+    assert s.max_upload_bytes == 110 * mib
+    assert s.max_json_bytes == 24 * mib
+    assert s.max_total_json_bytes == 160 * mib
+    assert s.max_json_bytes > 13 * mib and s.max_upload_bytes > 100 * mib
+
+
 @pytest.mark.parametrize("env,message", [
     ({"PUBLIC_URL": None}, "PUBLIC_URL is required"),
     ({"PUBLIC_URL": "http://linernotes.example.com"}, "must use https"),

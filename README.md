@@ -401,6 +401,11 @@ One-time setup:
      plan) spin-down, and the image's default database is a SQLite file on it. So either set `DATABASE_URL` to a
      Render Postgres database's Internal URL (a `postgres://` URL works as is), or, on a paid instance, add a
      Disk mounted at `/data`. Without one of these, every account and upload disappears on the next deploy.
+   * **Upload limits fit the free plan's 512 MB.** By default one export is read at a time
+     (`MAX_CONCURRENT_UPLOADS=1`), an upload can be up to 110 MB (`MAX_UPLOAD_MB`), each JSON file up to 24 MB
+     (`MAX_JSON_MB`) and all of them together up to 160 MB unzipped (`MAX_TOTAL_JSON_MB`). A full export is about
+     100 MB of JSON; at these limits the server peaks around 410 MB, and higher ones can run it out of memory.
+     Bigger uploads are asked to come in smaller batches. Raise these only on a larger instance.
 2. **GitHub → the repo → Settings → Secrets and variables → Actions:**
    * Secret `RENDER_DEPLOY_HOOK_URL`: the deploy hook URL.
    * Variable `RENDER_URL`: the same `https://` address as `PUBLIC_URL`, with no `/` at the end.

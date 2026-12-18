@@ -107,7 +107,12 @@ def wait_for_musicbrainz(interval: float | None = None) -> None:
         time.sleep(wait)
 
 
+NO_YEAR = 0  # lookup_release_year's answer when MusicBrainz was asked and has no year: safe to cache
+
+
 def lookup_release_year(artist: str, track: str) -> int | None:
+    """The earliest release year, NO_YEAR when MusicBrainz has none, or None when it couldn't be asked (a timeout,
+    a rate limit, an outage), which callers must not cache: the next run asks again."""
     if not settings.musicbrainz_enabled:
         return None
     query = f"recording:{_lucene_phrase(track)} AND artist:{_lucene_phrase(artist)}"
@@ -115,11 +120,16 @@ def lookup_release_year(artist: str, track: str) -> int | None:
     try:
         r = httpx.get("https://musicbrainz.org/ws/2/recording", headers=_user_agent(), timeout=10,
                       params={"query": query, "fmt": "json", "limit": 5})
-        years = [year for rec in r.json().get("recordings", [])
-                 if isinstance(rec, dict) and (year := year_of(rec.get("first-release-date")))]
-        return min(years) if years else None
-    except (httpx.HTTPError, ValueError, AttributeError, TypeError):
+        if r.status_code != 200:  # MusicBrainz answers a rate limit with 503 and an error body
+            return None
+        recordings = r.json().get("recordings")
+    except (httpx.HTTPError, ValueError, AttributeError):
         return None
+    if not isinstance(recordings, list):
+        return None
+    years = [year for rec in recordings
+             if isinstance(rec, dict) and (year := year_of(rec.get("first-release-date")))]
+    return min(years) if years else NO_YEAR
 
 
 def _fetch_top_tracks(artist: str) -> list[str] | None:
@@ -184,7 +194,10 @@ def enrich_profile(profile_id: int, max_tracks: int = 150) -> None:
             info = s.get(TrackInfo, key)
             if info and info.looked_up:
                 continue
-            upsert(s, TrackInfo, [{"key": key, "release_year": lookup_release_year(artist, track), "looked_up": True}])
+            year = lookup_release_year(artist, track)
+            if year is None:  # a failed request isn't "no year": leave it unlooked-up so it's retried
+                continue
+            upsert(s, TrackInfo, [{"key": key, "release_year": year or None, "looked_up": True}])
             s.commit()
 
 

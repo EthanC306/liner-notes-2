@@ -68,7 +68,7 @@ both merge. So:
 - Get the id from `make next-migration`. Set `revision = "NNNN"` and `down_revision` = the previous one.
 - Migrations are self-contained: never import app code into them.
 - Test the upgrade on both databases (see `tests/test_migrations.py`).
-- If `check_migrations.py` says `main` moved on: merge `origin/main` into your branch, rename your file to the
+- If `scripts/check_migrations.py` says `main` moved on: merge `origin/main` into your branch, rename your file to the
   next free number, update `revision` and `down_revision`, re-run the tests, push.
 
 ## Conflicts and keeping up to date

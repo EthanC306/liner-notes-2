@@ -22,6 +22,7 @@ use http://127.0.0.1:8000/api/spotify/callback for local runs).
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import logging
 import re
@@ -246,11 +247,16 @@ def search_artist_image(token: str, name: str) -> tuple[bool, str | None]:
     match = _exact_match(artists.get("items") if isinstance(artists, dict) else None, name)
     if not match:
         return True, None
-    listed = match.get("images") if isinstance(match.get("images"), list) else []
+    return True, _image_at_least(match.get("images"), 160)
+
+
+def _image_at_least(listed: object, width: int) -> str | None:
+    """The smallest safe image at least `width` pixels wide, else the largest one there is."""
+    listed = listed if isinstance(listed, list) else []
     images = [i for i in listed if isinstance(i, dict) and safe_image_url(i.get("url"))]
     images.sort(key=_width)
-    pick = next((i for i in images if _width(i) >= 160), images[-1] if images else None)
-    return True, pick["url"] if pick else None
+    pick = next((i for i in images if _width(i) >= width), images[-1] if images else None)
+    return pick["url"] if pick else None
 
 
 def _width(image: dict) -> int:
@@ -305,6 +311,74 @@ def artist_images(s, names: list[str]) -> dict[str, str | None]:
         upsert(s, ArtistImage, [{"artist": name, "url": url} for name, url in found.items()])
         s.commit()
     return {n: out.get(n) or None for n in names}
+
+
+# ---------- Track lookup (Song of the Day; app-only token, no user login needed) ----------
+_CATALOG_ID = re.compile(r"[0-9A-Za-z]{22}")  # Spotify track, artist and album ids; checked with fullmatch
+TRACK_SEARCH_LIMIT = 10  # Development Mode apps get at most 10 search results a page
+
+
+def _search_phrase(text: str) -> str:
+    """A quoted value for one of Spotify's search filters (track:"..."); a quote inside would end it early."""
+    return '"' + text.replace('"', " ") + '"'
+
+
+def _catalog_id(value: object) -> str | None:
+    return value if isinstance(value, str) and _CATALOG_ID.fullmatch(value) else None
+
+
+def _catalog_track(item: object, artist: str, track: str) -> dict | None:
+    """A search result as {track_id, track, artist_id, artist, album_id, album, image}, if it is exactly `track` by
+    `artist` (names compared ignoring case; the artist may be any of the song's artists) and every id is well formed."""
+    if not isinstance(item, dict):
+        return None
+    album = item.get("album") if isinstance(item.get("album"), dict) else {}
+    name, track_id, album_id = clean_text(item.get("name"), 300), _catalog_id(item.get("id")), _catalog_id(album.get("id"))
+    if not (name and track_id and album_id) or name.casefold() != track.casefold():
+        return None
+    for a in item.get("artists") if isinstance(item.get("artists"), list) else []:
+        a = a if isinstance(a, dict) else {}
+        artist_name, artist_id = clean_text(a.get("name"), 300), _catalog_id(a.get("id"))
+        if artist_name and artist_id and artist_name.casefold() == artist.casefold():
+            return {"track_id": track_id, "track": name, "artist_id": artist_id, "artist": artist_name,
+                    "album_id": album_id, "album": clean_text(album.get("name"), 300) or None,
+                    "image": _image_at_least(album.get("images"), 160)}
+    return None
+
+
+def search_track(token: str | None, artist: str, track: str) -> tuple[bool, dict | None]:
+    """(ok, match): Spotify's catalog entry for exactly this song by this artist, or match=None if no result matched
+    exactly. ok=False means the request failed (or there is no token), so the caller can tell the two apart.
+
+    Uses /v1/search with the app-only token, the same endpoint the artist photos use. None of the endpoints Spotify
+    has closed to newer apps (recommendations, related artists, artist top tracks, audio features) is involved."""
+    if settings.spotify_fake:
+        return True, _fake_search_track(artist, track)
+    if not token:
+        return False, None
+    try:
+        r = httpx.get(f"{API}/search", timeout=10, headers={"Authorization": f"Bearer {token}"},
+                      params={"q": f"track:{_search_phrase(track)} artist:{_search_phrase(artist)}", "type": "track",
+                              "limit": TRACK_SEARCH_LIMIT})
+        data = r.json() if r.status_code == 200 else None
+    except (httpx.HTTPError, ValueError):
+        return False, None
+    if not isinstance(data, dict):
+        return False, None
+    tracks = data.get("tracks")
+    items = tracks.get("items") if isinstance(tracks, dict) else None
+    for item in items if isinstance(items, list) else []:
+        if found := _catalog_track(item, artist, track):
+            return True, found
+    return True, None
+
+
+def _fake_search_track(artist: str, track: str) -> dict:
+    """SPOTIFY_FAKE: every song exists, each artist has one album, and ids are made up from the names."""
+    def fake_id(*parts: str) -> str:
+        return hashlib.sha256("\t".join(parts).casefold().encode()).hexdigest()[:22]
+    return {"track_id": fake_id("track", artist, track), "track": track, "artist_id": fake_id("artist", artist),
+            "artist": artist, "album_id": fake_id("album", artist), "album": f"The best of {artist}", "image": None}
 
 
 # ---------- Snapshot ----------

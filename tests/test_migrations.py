@@ -422,7 +422,7 @@ def test_migrations_leave_a_new_sqlite_database_in_wal(tmp_path):
 
 
 # ---------- profile ids are never reused (0004) ----------
-ADDED_AFTER_0004 = ("spotify_recent_plays", "swipes")
+ADDED_AFTER_0004 = ("spotify_recent_plays", "song_of_the_day", "swipes")
 CHILD_TABLES = ("accounts", "sessions", "oauth_states", "plays", "playlist_tracks", "spotify_snapshots",
                 "spotify_logins", "local_tags", "mixtapes")
 

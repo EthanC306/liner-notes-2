@@ -10,8 +10,8 @@ import time
 from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import (
-    Boolean, CheckConstraint, Column, DateTime, ForeignKey, Index, Integer, String, Text, UniqueConstraint, create_engine,
-    delete, event, select, update,
+    Boolean, CheckConstraint, Column, Date, DateTime, ForeignKey, Index, Integer, String, Text, UniqueConstraint,
+    create_engine, delete, event, select, update,
 )
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -312,10 +312,28 @@ class Swipe(Base):
     )
 
 
+class SongOfTheDay(Base):
+    """One listener's song of the day (see song_of_the_day.py). One row per day, so the pick stays put all day; the
+    rows also remember every past pick, so a song is never given twice (enforced by the unique constraint) and the
+    artist and album gaps can be checked. Ids are Spotify's. `day` is the listener's own calendar date."""
+    __tablename__ = "song_of_the_day"
+    profile_id = Column(Integer, ForeignKey("profiles.id", ondelete="CASCADE"), primary_key=True)
+    day = Column(Date, primary_key=True)
+    track_id = Column(String(64), nullable=False)
+    artist_id = Column(String(64), nullable=False)
+    album_id = Column(String(64), nullable=False)
+    track = Column(String(300), nullable=False)
+    artist = Column(String(300), nullable=False)
+    album = Column(String(300))
+    image = Column(String(500))  # album cover, already checked by spotify.safe_image_url
+    created_at = Column(DateTime, nullable=False, default=utcnow)
+    __table_args__ = (UniqueConstraint("profile_id", "track_id", name="uq_song_of_the_day_track"),)
+
+
 # Every table that holds one profile's own rows, children before parents. Shared caches (artist_info,
 # track_info, artist_top_tracks, artist_images) hold no personal data and are kept.
 PROFILE_TABLES = (AuthSession, OAuthState, Account, SpotifyLogin, SpotifySnapshot, RecentPlay, Play, PlaylistTrack,
-                  LocalTag, Mixtape, Swipe)
+                  LocalTag, Mixtape, SongOfTheDay, Swipe)
 
 
 def lock_profile(s, profile_id: int) -> bool:

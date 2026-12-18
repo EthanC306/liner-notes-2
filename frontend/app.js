@@ -69,6 +69,30 @@ async function fetchApi(path, { probe = false, headers = {}, ...init } = {}) {
   return (res.headers.get("content-type") || "").includes("json") ? res.json() : res.text();
 }
 
+// The From / To / Genre filters as a query string, for the pages whose numbers follow them.
+function filterQuery() {
+  const p = new URLSearchParams();
+  for (const [id, name] of [["f-start", "start"], ["f-end", "end"], ["f-genre", "genre"]]) {
+    const v = $("#" + id).value; if (v) p.set(name, v);
+  }
+  return p.toString();
+}
+const stat = (name, extra = "") => api(`/api/stats/${name}?${filterQuery()}${extra}`);
+
+// ---------- Charts ----------
+function css(name) { return getComputedStyle(document.documentElement).getPropertyValue(name).trim(); }
+const palette = () => ["--c1", "--c2", "--c3", "--c4", "--c5", "--c6"].map(css);
+
+// Every chart goes through here, so it picks up the theme and is destroyed when the page changes.
+function chart(canvas, config) {
+  Chart.defaults.font.family = "JetBrains Mono, monospace";
+  Chart.defaults.color = css("--ink-2");
+  Chart.defaults.borderColor = css("--rule");
+  const c = new Chart(canvas, config);
+  charts.push(c);
+  return c;
+}
+
 // Follow a redirect the server handed us, but only to this site or an https page (Spotify's login).
 function leaveTo(url) {
   const u = new URL(url, location.href);
@@ -516,6 +540,7 @@ async function boot() {
     const locked = sec.pages.every((p) => isLocked(p.id));
     return `<a href="${pageUrl(sec, sec.pages[0])}" data-link data-sec="${sec.id}" class="${locked ? "locked" : ""}">${esc(sec.label)}${locked ? LOCK : ""}</a>`;
   }).join("");
+  fillSongOfTheDay($("#side-sotd"));  // not awaited: the page shouldn't wait for Spotify
   bootedGen = gen;
   return true;
 }
@@ -552,7 +577,8 @@ function renderRoute({ sec, page }) {
   box.innerHTML = skeleton();
   $("#view").replaceChildren(box);
   const view = isLocked(page.id) ? (v) => lockedView(v, page) : (quickMode && QUICK_VIEWS[page.id]) || VIEWS[page.id];
-  view(box).catch((e) => { if (seq === renderSeq) box.innerHTML = `<div class="empty">${esc(e.message)}</div>`; });
+  // A view that throws shows its message in place of the page, marked so the browser tests can tell it from an empty state.
+  view(box).catch((e) => { if (seq === renderSeq) box.innerHTML = `<div class="empty view-error" role="alert">${esc(e.message)}</div>`; });
 }
 const rerender = () => { const r = parseRoute(location.pathname); if (r) renderRoute(r); };
 
@@ -626,7 +652,7 @@ const QUICK_VIEWS = {
       <h3>${esc(title)}</h3>${sub ? `<p class="muted">${esc(sub)}</p>` : ""}<span class="home-cta">${esc(cta)} →</span></a>`;
     const lockedCard = (kicker, title, href) => `<a class="home-card locked" href="${href}" data-link><p class="kicker">${LOCK} ${esc(kicker)}</p>
       <h3>${esc(title)}</h3><p class="muted">Needs your streaming history.</p><span class="home-cta">Why it's locked →</span></a>`;
-    v.innerHTML = `${quickBanner(q)}
+    v.innerHTML = `${quickBanner(q)}<section class="sotd home-sotd" aria-label="Song of the day"></section>
       <div class="stats">
         <div class="stat locked-stat"><b>—</b><span>hours ${LOCK}</span></div>
         <div class="stat locked-stat"><b>—</b><span>plays ${LOCK}</span></div>
@@ -645,6 +671,7 @@ const QUICK_VIEWS = {
       ${q.recent.length ? `<section class="section recent"><p class="kicker">Just played</p><h2>Your last ${q.recent.length} plays</h2>
         <ol class="quick-list">${q.recent.slice(0, 10).map((t) => `<li><b>${esc(t.track)}</b> · ${esc(t.artist)}
           <span class="muted">${new Date(t.played_at).toLocaleString([], { dateStyle: "medium", timeStyle: "short" })}</span></li>`).join("")}</ol></section>` : ""}`;
+    fillSongOfTheDay(v.querySelector(".home-sotd"));
   },
 
   async top(v) {
@@ -729,6 +756,43 @@ async function fillAvatars(root) {
   }
 }
 
+// ---------- Song of the Day ----------
+// A card in the sidebar on every page; on narrow screens the sidebar is a top bar, so Home shows it instead.
+// The browser sends its own date, so the song changes at the listener's midnight (the server allows a day either
+// side of UTC). Both places share one cached request.
+const localDate = (d = new Date()) =>
+  `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+const SOTD_EMPTY = {
+  needs_history: `Upload your streaming history to unlock a new song picked for you every day.
+    <a href="/" data-link>Go to the import page</a>`,
+  spotify_unavailable: "Spotify isn't set up on this server, so there's no song of the day.",
+  no_candidates: "Nothing new to suggest today: everything that fits your taste is already heard or was picked lately. Check back tomorrow.",
+};
+
+function sotdCard(r) {
+  const kicker = '<p class="kicker">Song of the day</p>';
+  const p = r.pick;
+  if (!p) return `${kicker}<p class="muted">${SOTD_EMPTY[r.reason] || SOTD_EMPTY.no_candidates}</p>`;
+  return `${kicker}<div class="sotd-main">
+      <span class="sotd-cover" aria-hidden="true">♪${p.image ? `<img src="${esc(p.image)}" alt="" loading="lazy" referrerpolicy="no-referrer">` : ""}</span>
+      <div><h3>${esc(p.track)}</h3><p class="muted">${esc(p.artist)}</p></div>
+    </div>${p.album ? `<p class="muted sotd-album">From <i>${esc(p.album)}</i></p>` : ""}
+    <a class="home-cta" href="${esc(p.url)}" target="_blank" rel="noopener noreferrer">Play on Spotify ↗</a>`;
+}
+
+async function fillSongOfTheDay(el) {
+  const gen = sessionGen;
+  el.hidden = false;
+  el.innerHTML = `<p class="kicker">Song of the day</p><div class="skel skel-line" style="width:80%"></div>
+    <div class="skel skel-line" style="width:55%"></div>`;
+  let html;
+  try { html = sotdCard(await api(`/api/song-of-the-day?date=${localDate()}`)); }
+  catch { html = '<p class="kicker">Song of the day</p><p class="muted">Couldn\'t load today\'s song.</p>'; }
+  if (gen !== sessionGen) return;  // logged out or switched while it loaded
+  el.innerHTML = html;
+  el.querySelector("img")?.addEventListener("error", (e) => e.target.remove());  // the ♪ stays behind it
+}
+
 // A card on Home that fills itself in when its data arrives and links into its section.
 function homeCard(v, id, { kicker, href }, load) {
   const card = v.querySelector(`[data-card="${id}"]`);
@@ -752,7 +816,7 @@ const VIEWS = {
       return;
     }
     const year = ov.years[ov.years.length - 1];
-    v.innerHTML = `
+    v.innerHTML = `<section class="sotd home-sotd" aria-label="Song of the day"></section>
       <div class="stats">
         <div class="stat"><b>${fmt(Math.round(ov.minutes / 60))}</b><span>hours</span></div>
         <div class="stat"><b>${fmt(ov.plays)}</b><span>plays</span></div>
@@ -763,6 +827,7 @@ const VIEWS = {
       <div class="home-cards">
         ${["artist", "song", "ghost", "next", "mixtape", "clock"].map((id) => `<a class="home-card" data-link data-card="${id}"></a>`).join("")}
       </div>`;
+    fillSongOfTheDay(v.querySelector(".home-sotd"));
     const topYear = api(`/api/stats/top?${new URLSearchParams({ start: year, end: year })}`);
     homeCard(v, "artist", { kicker: `Top artist of ${year}`, href: "/stats/top" }, async () => {
       const a = (await topYear).artists[0];

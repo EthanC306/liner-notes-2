@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import uuid
+from datetime import date
 
 import pytest
 from sqlalchemy import func, select
@@ -17,14 +18,14 @@ import main
 import spotify
 from config import settings
 from conftest import PASSWORD, unique_email
-from db import PROFILE_TABLES, Account, AuthSession, Base, Profile, SessionLocal
+from db import PROFILE_TABLES, Account, AuthSession, Base, Profile, SessionLocal, SongOfTheDay
 from helpers import EXTENDED_NAME, extended_rows, upload_files
 
 # Where each table holding a profile's rows appears in the export.
 EXPORTED = {"profiles": "profile", "accounts": "account", "plays": "plays", "playlist_tracks": "playlist_tracks",
             "local_tags": "local_tags", "mixtapes": "mixtapes", "spotify_snapshots": "spotify_snapshot",
             "spotify_logins": "spotify_linked", "sessions": "sessions",
-            "spotify_recent_plays": "spotify_recent_plays", "swipes": "swipes"}
+            "spotify_recent_plays": "spotify_recent_plays", "song_of_the_day": "songs_of_the_day", "swipes": "swipes"}
 # Tables deliberately left out of the export, and why.
 NOT_EXPORTED = {"oauth_states": "a Spotify login in progress: a ten-minute handshake, not data about the person"}
 PERSONAL_TABLES = {t.name for t in Base.metadata.sorted_tables if "profile_id" in t.c} | {"profiles"}
@@ -74,6 +75,9 @@ def full_profile(client, user, monkeypatch, new_client):
     assert new_client().post("/api/auth/forgot", json={"email": user["email"]}).status_code == 200
     with SessionLocal() as s:
         profile_id = s.scalar(select(Account.profile_id).where(Account.email == user["email"]))
+        s.add(SongOfTheDay(profile_id=profile_id, day=date(2026, 12, 1), track_id="T" * 22, artist_id="A" * 22,
+                           album_id="L" * 22, track="New Song", artist="New Artist", album="New Album"))
+        s.commit()
     counts = rows_for(profile_id)
     assert all(counts.values()), counts  # the fixture really did fill every table
     return {"id": profile_id, "slug": slug, "phone": phone, **user}
@@ -97,6 +101,8 @@ def test_export_has_everything_but_credentials(client, full_profile):
         {"artist": "Artist", "city": "Athens"}]
     assert data["spotify_snapshot"]["top"] and len(data["sessions"]) == counts["sessions"] == 2
     assert [(w["track"], w["artist"], w["direction"]) for w in data["swipes"]] == [("Song 9", "Someone New", "like")]
+    assert [(d["day"], d["track"], d["track_id"]) for d in data["songs_of_the_day"]] == [
+        ("2026-12-01", "New Song", "T" * 22)]
     # No credential, in any form: password hash, token digests, reset or legacy key hashes.
     with SessionLocal() as s:
         account = s.scalar(select(Account).where(Account.profile_id == full_profile["id"]))
@@ -173,5 +179,6 @@ def test_reset_history_keeps_the_account(client, full_profile):
     counts = rows_for(full_profile["id"])
     assert counts["plays"] == 0 and counts["playlist_tracks"] == 0
     assert counts["accounts"] == 1 and counts["mixtapes"] == 1 and counts["local_tags"] == 1
+    assert counts["song_of_the_day"] == 1  # past picks survive, so a re-upload can't bring one back
     me = client.get("/api/me").json()
     assert not me["has_plays"] and not me["extended"] and me["email"] == full_profile["email"]

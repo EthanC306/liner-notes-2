@@ -1,7 +1,7 @@
 """swipes: likes and passes on recommended songs (the Swipe page).
 
 Revision ID: 0007
-Revises: 0005 (temporarily; see down_revision)
+Revises: 0006
 Create Date: 2026-12-17
 
 Each row is one swipe on one song. Recommendations are names (Last.fm similar artists and their top tracks), so a
@@ -17,8 +17,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision: str = "0007"
-# TODO(swipe): change to "0006" once Song of the Day (which adds migration 0006) merges into main.
-down_revision: Union[str, Sequence[str], None] = "0005"
+down_revision: Union[str, Sequence[str], None] = "0006"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 

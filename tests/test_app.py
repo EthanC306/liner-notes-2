@@ -221,6 +221,22 @@ def test_spotify_export_lines_are_only_real_track_uris(client):
     assert "evil" not in r.text and "spotify:track:" + "a" * 22 in r.text
 
 
+def test_dialect_insert_is_only_built_in_db_py():
+    """Every upsert goes through db.dialect_insert, so the SQLite/Postgres choice lives in one place."""
+    import pathlib
+    backend = pathlib.Path(__file__).resolve().parent.parent / "backend"
+    offenders = [p.name for p in backend.glob("*.py") if p.name != "db.py" and "sqlite_insert" in p.read_text()]
+    assert offenders == []
+
+
+def test_dev_setup_pins_python_312():
+    import pathlib
+    root = pathlib.Path(__file__).resolve().parent.parent
+    assert (root / ".python-version").read_text().strip() == "3.12"
+    makefile = (root / "Makefile").read_text()
+    assert "python3.12" in makefile and "python3 -m venv" not in makefile
+
+
 def test_missing_tools_skip_locally_but_fail_in_ci(monkeypatch):
     import pytest
     from _pytest.outcomes import Failed, Skipped

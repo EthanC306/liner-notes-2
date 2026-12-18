@@ -24,8 +24,6 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import case, delete, func, select, update
-from sqlalchemy.dialects.postgresql import insert as pg_insert
-from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
 
 import mailer
@@ -33,7 +31,7 @@ import ratelimit
 import security
 import sessions
 from config import LEGACY_DEMO_KEYS, settings
-from db import (Account, LoginThrottle, Play, Profile, SpotifyLogin, SpotifySnapshot, SpotifyToken, engine,
+from db import (Account, LoginThrottle, Play, Profile, SpotifyLogin, SpotifySnapshot, SpotifyToken, dialect_insert,
                 utcnow)
 from sessions import Auth, get_db, optional_auth, require_auth
 from validation import clean_text, normalize_email, valid_email
@@ -137,9 +135,9 @@ def _check_lockout(s, email: str) -> None:
 def _record_failure(s, email: str) -> None:
     """Count a failed login atomically (an upsert, so concurrent failures can't overwrite each other's count)."""
     key, now = _throttle_key(email), utcnow()
-    insert = pg_insert if engine.dialect.name == "postgresql" else sqlite_insert
+    insert = dialect_insert(s, LoginThrottle)
     stale = LoginThrottle.last_failure_at < now - FAILURE_MEMORY
-    s.execute(insert(LoginThrottle).values(key_hash=key, failures=1, last_failure_at=now).on_conflict_do_update(
+    s.execute(insert.values(key_hash=key, failures=1, last_failure_at=now).on_conflict_do_update(
         index_elements=["key_hash"],
         set_={"failures": case((stale, 1), else_=LoginThrottle.failures + 1), "last_failure_at": now}))
     failures = s.scalar(select(LoginThrottle.failures).where(LoginThrottle.key_hash == key))

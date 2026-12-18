@@ -2,6 +2,7 @@
 .PHONY: run run-fake-spotify setup demo test test-postgres stress e2e smoke check lock
 
 PY := .venv/bin/python
+PYTHON312 ?= python3.12  # the dev dependencies (pgserver) have no Python 3.13 wheel yet
 
 run:
 	cd backend && ../.venv/bin/uvicorn main:app --reload
@@ -10,7 +11,8 @@ run-fake-spotify:  ## same, but "Connect Spotify" uses sample data instead of a 
 	cd backend && SPOTIFY_FAKE=1 ../.venv/bin/uvicorn main:app --reload
 
 setup:  ## first time only: install the locked, hash-checked dependencies and generate demo data
-	python3 -m venv .venv && .venv/bin/pip install --require-hashes -r requirements-dev.txt
+	@command -v $(PYTHON312) >/dev/null || { echo "make setup needs Python 3.12 ($(PYTHON312) not found). Install it (for example 'uv python install 3.12' or 'brew install python@3.12') or run: make setup PYTHON312=/path/to/python3.12"; exit 1; }
+	$(PYTHON312) -m venv .venv && .venv/bin/pip install --require-hashes -r requirements-dev.txt
 	$(MAKE) demo
 
 demo:

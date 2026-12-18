@@ -10,8 +10,8 @@ import time
 from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import (
-    Boolean, Column, Date, DateTime, ForeignKey, Index, Integer, String, Text, UniqueConstraint, create_engine, delete,
-    event, select, update,
+    Boolean, CheckConstraint, Column, Date, DateTime, ForeignKey, Index, Integer, String, Text, UniqueConstraint,
+    create_engine, delete, event, select, update,
 )
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -287,6 +287,31 @@ class Mixtape(Base):
     created_at = Column(DateTime, default=utcnow)
 
 
+class Swipe(Base):
+    """A like or a pass on a recommended song (the Swipe page). Recommendations are names (Last.fm similar artists
+    and their top tracks), so songs are identified by name too: track_key is the normalized "artist\\ttrack"
+    (taste.track_key), and a song can be swiped once per profile. The Spotify ids stay empty until track search
+    can fill them. taste.py turns these rows into the boosts and penalties recommend.candidates applies."""
+    __tablename__ = "swipes"
+    id = Column(Integer, primary_key=True)
+    profile_id = Column(Integer, ForeignKey("profiles.id", ondelete="CASCADE"), nullable=False)
+    track = Column(String(300), nullable=False)
+    artist = Column(String(300), nullable=False)
+    album = Column(String(300))
+    track_key = Column(String(620), nullable=False)
+    genre = Column(String(100))  # the artist's top Last.fm tag when swiped
+    direction = Column(String(4), nullable=False)  # "like" | "pass"
+    spotify_track_id = Column(String(64))
+    spotify_artist_id = Column(String(64))
+    spotify_album_id = Column(String(64))
+    swiped_at = Column(DateTime, nullable=False, default=utcnow)
+    __table_args__ = (
+        UniqueConstraint("profile_id", "track_key", name="uq_swipe"),
+        CheckConstraint("direction IN ('like', 'pass')", name="ck_swipe_direction"),
+        Index("ix_swipes_profile_artist", "profile_id", "artist"),
+    )
+
+
 class SongOfTheDay(Base):
     """One listener's song of the day (see song_of_the_day.py). One row per day, so the pick stays put all day; the
     rows also remember every past pick, so a song is never given twice (enforced by the unique constraint) and the
@@ -308,7 +333,7 @@ class SongOfTheDay(Base):
 # Every table that holds one profile's own rows, children before parents. Shared caches (artist_info,
 # track_info, artist_top_tracks, artist_images) hold no personal data and are kept.
 PROFILE_TABLES = (AuthSession, OAuthState, Account, SpotifyLogin, SpotifySnapshot, RecentPlay, Play, PlaylistTrack,
-                  LocalTag, Mixtape, SongOfTheDay)
+                  LocalTag, Mixtape, SongOfTheDay, Swipe)
 
 
 def lock_profile(s, profile_id: int) -> bool:

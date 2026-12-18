@@ -310,7 +310,7 @@ without one. CI runs the full suite on both SQLite and Postgres for every change
   one. You can also upload as a guest and sign up afterwards to keep the data. **Delete everything** erases a
   profile.
 * **Every page:** Home; Stats (Top, Over time, Decades & genres, Clock); Habits (Ghosts, Repeats, Skips & love,
-  Clean up); Explore (Discover, Mixtape, Local scene); Social (Compare, You). Most pages filter by date range
+  Clean up); Swipe; Explore (Discover, Mixtape, Local scene); Social (Compare, You). Most pages filter by date range
   and genre.
 * **Fix-it exports:** lists of `spotify:track:` links to paste into a playlist in the Spotify desktop app.
 * **Mixtape share links**, and **Compare** with a friend using a share code.
@@ -463,6 +463,7 @@ the patch for fixes, the minor for new features.
 ```
 backend/   main.py (API routes)  auth.py sessions.py security.py (accounts, sessions, hashing)
            spotify.py (OAuth + API)  chat.py llm.py (Claude)  stats.py parser.py enrich.py recommend.py
+           swipe.py (the Swipe page)  taste.py (how swipes change recommendations)
            db.py (models)  migrate.py + migrations/ (Alembic)  middleware.py ratelimit.py validation.py
            maintenance.py (retention)  mailer.py  config.py (settings, checked at startup)
 frontend/  index.html  styles.css  lib.js (escaping, Markdown)  app.js  vendor/ (pinned, hash-checked)
@@ -480,6 +481,15 @@ The **Mixtape** tab builds a tape of songs you loved but stopped playing, ordere
 eras with a liner note for each one. Use the sliders to set the length and how long a song has to be gone. **Save**
 gives you a public link (`/?mixtape=...`) that shows only the tracklist. **Copy to Spotify** works like the
 fix-it exports below.
+
+## Swipe
+
+The **Swipe** page deals one recommended song at a time: songs by the artists Discover would suggest (Last.fm
+similar artists you've never played), never one you've swiped before or one already in your history. Drag the card
+right to like it or left to pass, or use the buttons or the arrow keys. Every swipe is saved and feeds back into the
+recommendations, Discover included: a like raises that artist and genre, and passes lower them. One pass is free, so
+a single song you didn't like doesn't demote an artist, and however many passes there are, an artist is pushed down,
+never removed. The weights are at the top of `backend/taste.py`.
 
 ## Fix-it actions
 

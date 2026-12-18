@@ -20,6 +20,7 @@ from sqlalchemy import func, select
 import enrich
 import llm
 import stats
+import taste
 from db import ArtistInfo, Play
 from validation import clean_text
 
@@ -68,6 +69,11 @@ def candidates(s, pid, n=15, seeds=None, genre=None):
             score[key] += (12 - rank) * (15 - i)
             if seed not in because[key]:
                 because[key].append(seed)
+    swipes = taste.load(s, pid, artist_key=_norm)
+    if swipes:  # swipes raise or lower artists and genres (see taste.py); no swipes, no change
+        genres = stats._artist_genres(s, names.values())
+        for k in score:
+            score[k] = round(score[k] * swipes.multiplier(k, genres.get(names[k], [])))
     return [{"artist": names[k], "score": sc, "because": because[k][:3]} for k, sc in score.most_common(n)]
 
 
@@ -135,8 +141,9 @@ def _ai_cached(pid: int, key_parts, make):
 def recommend(s, pid, use_ai=True, seeds=None, genre=None):
     cands = candidates(s, pid, seeds=seeds, genre=genre)
     tops = enrich.top_tracks_many(s, [c["artist"] for c in cands])
+    passed = taste.load(s, pid).passed  # songs you passed on in Swipe are never suggested again
     for c in cands:
-        c["tracks"] = tops[c["artist"]][:3]
+        c["tracks"] = [t for t in tops[c["artist"]] if taste.track_key(c["artist"], t) not in passed][:3]
         c["why"] = f"Fans of {' and '.join(c['because'][:2])} play them a lot."
     if not cands or not use_ai:
         return {"items": cands, "ai": False}

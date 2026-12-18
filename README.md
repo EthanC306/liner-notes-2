@@ -440,6 +440,7 @@ default callback, or set it to the exact registered URI for that same origin. Fo
 ## Tests
 
 ```bash
+make setup          # first time: needs Python 3.12 exactly (see .python-version); the test tools have no 3.13 build yet
 make test           # unit, API, security, migration and concurrency tests on SQLite, plus the JS tests (Node)
 make test-postgres  # the same on a throwaway local Postgres (no Docker needed)
 make stress         # load and concurrency against a real 3-worker server

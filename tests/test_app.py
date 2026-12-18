@@ -227,3 +227,11 @@ def test_dialect_insert_is_only_built_in_db_py():
     backend = pathlib.Path(__file__).resolve().parent.parent / "backend"
     offenders = [p.name for p in backend.glob("*.py") if p.name != "db.py" and "sqlite_insert" in p.read_text()]
     assert offenders == []
+
+
+def test_dev_setup_pins_python_312():
+    import pathlib
+    root = pathlib.Path(__file__).resolve().parent.parent
+    assert (root / ".python-version").read_text().strip() == "3.12"
+    makefile = (root / "Makefile").read_text()
+    assert "python3.12" in makefile and "python3 -m venv" not in makefile

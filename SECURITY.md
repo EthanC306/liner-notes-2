@@ -10,7 +10,7 @@ Don't open a public issue. Include what you found, how to reproduce it, and what
 **Passwords** (NIST SP 800-63B-4)
 * Stored as Argon2id hashes: 64 MiB of memory, 3 passes, 4 lanes, a 16-byte random salt and a 256-bit tag
   (RFC 9106's second recommended option). Hashes from before Argon2 are upgraded at the next login.
-* New passwords need at least 15 characters (up to 256, any characters, spaces included). They're checked
+* New passwords need at least 8 characters (up to 256, any characters, spaces included). They're checked
   against common passwords (also padded or in leetspeak), repeated patterns, keyboard and alphabet runs, and
   the account's own email and name. There are no composition rules and no forced periodic changes.
 * Each email address is locked after repeated failed logins (10 by default), with the lock doubling up to 15

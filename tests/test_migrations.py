@@ -422,6 +422,7 @@ def test_migrations_leave_a_new_sqlite_database_in_wal(tmp_path):
 
 
 # ---------- profile ids are never reused (0004) ----------
+ADDED_AFTER_0004 = ("spotify_recent_plays",)
 CHILD_TABLES = ("accounts", "sessions", "oauth_states", "plays", "playlist_tracks", "spotify_snapshots",
                 "spotify_logins", "local_tags", "mixtapes")
 
@@ -469,7 +470,11 @@ def test_upgrading_a_populated_sqlite_database_stops_profile_ids_being_reused(tm
 
     migrate.upgrade(url)
     assert migrate.current_revision(url) == HEAD and schema_drift(url) == []
-    assert sqlite_contents(url) == before  # same ids, same rows everywhere, same indexes and foreign keys
+    after = sqlite_contents(url)
+    for part in after.values():  # tables that migrations after 0004 add aren't part of what 0004 must keep
+        for table in ADDED_AFTER_0004:
+            part.pop(table)
+    assert after == before  # same ids, same rows everywhere, same indexes and foreign keys
     assert "AUTOINCREMENT" in profiles_sql(path).upper()
     with sqlite3.connect(path) as conn:
         conn.execute("PRAGMA foreign_keys=ON")

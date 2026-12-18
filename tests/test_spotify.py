@@ -24,7 +24,7 @@ import security
 import spotify
 from config import settings
 from conftest import PASSWORD, unique_email
-from db import (Account, ArtistImage, AuthSession, Base, OAuthState, PlaylistTrack, Profile, SessionLocal,
+from db import (Account, ArtistImage, AuthSession, Base, OAuthState, PlaylistTrack, Profile, RecentPlay, SessionLocal,
                 SpotifyLogin, SpotifySnapshot, delete_profile, utcnow)
 from helpers import basic_rows, upload_files
 
@@ -718,3 +718,77 @@ def test_artist_photos_are_looked_up_once(client, user, monkeypatch):
     assert all(url.startswith("https://e-cdns-images.dzcdn.net/") for url in first.values())
     again = client.get("/api/spotify/artist-images", params={"names": names[:40]}).json()
     assert again == first and len(asked) == 40  # answered from the cache
+
+
+# ---------- guess your top artists ----------
+def plays_by(*artists: str, hours_ago: int = 1) -> list[dict]:
+    """Recently-played items, newest first, one an hour, ending `hours_ago` hours ago."""
+    now = utcnow()
+    return [{"played_at": (now - timedelta(hours=hours_ago + i)).isoformat(timespec="milliseconds") + "Z",
+             "track": {"name": f"Song {i}", "artists": [{"name": a}], "album": {"name": "LP"}}}
+            for i, a in enumerate(artists)]
+
+
+def guess(client, *artists: str):
+    return client.post("/api/spotify/guess", json={"artists": list(artists)})
+
+
+def test_recent_plays_build_up_across_reconnects_and_rank_the_last_30_days(client, fake):
+    """Spotify only ever returns the last 50 plays, so each connect adds the new ones to what's kept; plays seen by
+    two fetches count once, and plays older than 30 days don't count."""
+    fake.recent = plays_by("Mitski", "Mitski", "Clairo", hours_ago=30) + \
+        [{"played_at": (utcnow() - timedelta(days=40)).isoformat() + "Z",
+          "track": {"name": "Old", "artists": [{"name": "Old Band"}], "album": {}}}]
+    assert log_in(client) == CONNECTED
+    fake.recent = plays_by("Clairo", "Clairo", "Mitski") + fake.recent[:2]  # overlaps the first fetch
+    assert log_in(client, "second-code") == CONNECTED
+
+    status = client.get("/api/spotify/guess").json()
+    assert status["plays"] == 6 and status["window_days"] == 30 and status["max_guesses"] == 5
+    assert "Mitski" not in json.dumps(status)  # the status never gives the answer away
+
+    r = guess(client, "Clairo", "Mitski")
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["plays"] == 6 and body["artists"] == 2
+    # A tie shares its rank and lists whoever was played most recently first.
+    assert [(a["rank"], a["artist"], a["plays"]) for a in body["actual"]] == [(1, "Clairo", 3), (1, "Mitski", 3)]
+    # Tied for first, so both guesses are in the right spot.
+    assert [(g["artist"], g["in_top"], g["exact"]) for g in body["guesses"]] == [("Clairo", True, True),
+                                                                                 ("Mitski", True, True)]
+    assert (body["in_top"], body["exact"]) == (2, 2)
+    with SessionLocal() as s:
+        profile_id = s.get(SpotifyLogin, fake.me["id"]).profile_id
+        assert s.scalar(select(func.count()).select_from(RecentPlay).where(RecentPlay.profile_id == profile_id)) == 7
+
+
+def test_guesses_are_scored_by_rank_and_matched_loosely(client, fake):
+    fake.recent = plays_by(*["The Weeknd"] * 4, *["Beyoncé"] * 3, *["SZA"] * 2, "Lorde", "Lorde", "Phoebe Bridgers")
+    log_in(client)
+    body = guess(client, "beyonce", "weeknd", "  Lorde ", "Taylor Swift").json()
+    rows = [(g["guess"], g["artist"], g["rank"], g["plays"], g["in_top"], g["exact"]) for g in body["guesses"]]
+    assert rows == [
+        ("beyonce", "Beyoncé", 2, 3, True, False),  # accents and case don't matter; 2nd, not 1st
+        ("weeknd", "The Weeknd", 1, 4, True, False),  # nor a leading "the"
+        ("Lorde", "Lorde", 3, 2, True, True),  # tied with SZA for 3rd, so 3rd is right
+        ("Taylor Swift", None, None, 0, False, False),  # not played lately
+    ]
+    assert (body["in_top"], body["exact"]) == (3, 1)
+    assert [a["artist"] for a in body["actual"]][:2] == ["The Weeknd", "Beyoncé"]
+    assert [a["rank"] for a in body["actual"]] == [1, 2, 3, 3, 5]
+
+
+def test_guess_needs_spotify_and_sensible_input(client, fake, user):
+    assert guess(client, "Anyone").status_code == 404  # an account without Spotify connected
+    assert client.get("/api/spotify/guess").status_code == 404
+    assert log_in(client) == CONNECTED
+    assert guess(client).status_code == 422
+    assert guess(client, "   ", "").status_code == 422
+    assert guess(client, "A", "B", "C", "D", "E", "F").status_code == 422
+    r = guess(client, "Mitski", "mitski!")
+    assert r.status_code == 422 and "twice" in r.json()["detail"]
+    assert guess(client, "x" * 1001).status_code == 422
+
+
+def test_guess_needs_a_session(client):
+    assert guess(client, "A").status_code == 401

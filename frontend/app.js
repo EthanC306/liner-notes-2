@@ -76,6 +76,9 @@ function leaveTo(url) {
   location.assign(u.href);
 }
 
+// A page to come back to once Spotify sends the browser back (it always returns to /home).
+const AFTER_SPOTIFY = "linernotes.afterSpotify";
+
 // "Connect Spotify": the server sets up a single-use login and sends us to Spotify (in test mode, straight back).
 async function connectSpotify(btn, report = toast) {
   btn.disabled = true;
@@ -207,10 +210,14 @@ function readReturnParams() {
   const q = new URLSearchParams(location.search);
   resetToken = resetTokenFrom(location.hash, location.search);
   const spotifyError = q.get("spotify_error"), spotifyOk = q.get("spotify") === "connected";
+  const back = sessionStorage.getItem(AFTER_SPOTIFY);
+  if (q.has("spotify") || spotifyError !== null) sessionStorage.removeItem(AFTER_SPOTIFY);
+  const returning = spotifyOk && isAppPath(back);
   if (q.has("reset") || /reset=/.test(location.hash) || q.has("spotify") || spotifyError !== null) {
-    history.replaceState(null, "", location.pathname);
+    history.replaceState(null, "", returning ? back : location.pathname);
   }
   if (spotifyError !== null) toast(spotifyErrorMessage(spotifyError));
+  else if (returning) toast("Spotify refreshed. Your latest plays are in.");
   else if (spotifyOk) toast("Spotify connected. Here's your first look.");
   if (resetToken) openAuth("reset");
 }
@@ -437,6 +444,7 @@ const SECTIONS = [
     { id: "love", label: "Skips & love", filtered: true },
     { id: "cleanup", label: "Clean up" },
   ] },
+  { id: "guess", label: "Guess", pages: [{ id: "artists", label: "Top artists" }] },
   { id: "explore", label: "Explore", pages: [
     { id: "discover", label: "Discover" },
     { id: "mixtape", label: "Mixtape" },
@@ -485,7 +493,7 @@ async function route() {
 let hasPlays = true;
 let quickMode = false;  // Spotify connected but no streaming history uploaded yet
 // Pages that work from the Spotify snapshot in quick mode; every other page shows as locked.
-const QUICK_PAGES = new Set(["home", "top", "decades", "you"]);
+const QUICK_PAGES = new Set(["home", "top", "decades", "artists", "you"]);
 const isLocked = (pageId) => quickMode && !QUICK_PAGES.has(pageId);
 
 // Set up the shell once per session (and after the data changes): header text and the filter options.
@@ -1000,6 +1008,91 @@ const VIEWS = {
     const smart = await api(`/api/recommendations?${qs}&ai=true`).catch(() => null);
     if (!out.isConnected) return;  // you moved on (new picks, another page) while the AI was thinking
     draw(smart?.ai ? smart : plain, false);
+  },
+
+  async artists(v) {
+    // Guess who you've played most in the last 30 days, then see who it really was (from Spotify's recent plays).
+    const st = VIEWS.artists;
+    st.guesses = st.guesses || [];
+    const head = `<p class="kicker">Guess</p><h2>Who have you been playing lately?</h2>`;
+    const refreshBtn = (label) => `<button class="btn small" type="button" data-refresh>${esc(label)}</button>`;
+    const wireRefresh = () => v.querySelectorAll("[data-refresh]").forEach((b) => b.addEventListener("click", () => {
+      sessionStorage.setItem(AFTER_SPOTIFY, location.pathname);
+      connectSpotify(b);
+    }));
+    const day = (iso) => new Date(iso).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+    let info;
+    try { info = await api("/api/spotify/guess"); }
+    catch (e) {
+      if (e.status !== 404) throw e;
+      v.innerHTML = `${head}<div class="empty"><p>This game uses your recent plays from Spotify.</p>
+        <p>${refreshBtn("Connect Spotify")}</p></div>`;
+      wireRefresh();
+      return;
+    }
+    const basis = `${fmt(info.plays)} play${info.plays === 1 ? "" : "s"} since ${day(info.since)}
+      ${info.tracked_since && new Date(info.tracked_since) > new Date(info.since) ? `(tracked from ${day(info.tracked_since)})` : ""}.
+      Last pulled from Spotify ${info.fetched_at ? day(info.fetched_at) : "a while ago"}.`;
+    const intro = `${head}<p class="muted">Rank the artists you think you've played most in the last
+      ${fmt(info.window_days)} days, then reveal who it really was. Every play counts, however short.</p>
+      <div class="toolbar guess-basis"><span class="muted">Based on ${basis}</span>${refreshBtn("Refresh from Spotify")}</div>
+      <p class="muted guess-note">Spotify only shares your last 50 plays at a time, so refresh every day or two to keep the month complete.</p>`;
+    if (!info.plays) {
+      v.innerHTML = `${intro}${empty(`No plays from the last ${fmt(info.window_days)} days yet. Refresh from Spotify to pull in your latest.`)}`;
+      wireRefresh();
+      return;
+    }
+
+    const showForm = () => {
+      v.innerHTML = `${intro}<form class="card guess-form" id="guess-form" novalidate>
+          <ol class="guess-inputs">${Array.from({ length: info.max_guesses }, (_, i) => `<li><label>
+            <span class="guess-num">#${i + 1}</span><input name="g" maxlength="300" autocomplete="off" spellcheck="false"
+              aria-label="Your number ${i + 1} artist" placeholder="${i ? "Artist (optional)" : "Artist"}" value="${esc(st.guesses[i] || "")}"></label></li>`).join("")}</ol>
+          <p class="auth-error" id="guess-error" role="alert"></p>
+          <button class="btn primary" type="submit">Reveal my top artists</button>
+        </form>`;
+      wireRefresh();
+      const form = $("#guess-form", v);
+      form.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const typed = [...form.querySelectorAll("input")].map((i) => i.value.trim());
+        st.guesses = typed;
+        const artists = typed.filter(Boolean);
+        const err = $("#guess-error", v);
+        if (!artists.length) { err.textContent = "Type at least one artist."; return; }
+        const btn = form.querySelector("button[type=submit]");
+        btn.disabled = true; err.textContent = "";
+        try {
+          showResult(await api("/api/spotify/guess", { method: "POST", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ artists }) }));
+        } catch (e2) { err.textContent = e2.message; btn.disabled = false; }
+      });
+    };
+
+    const showResult = (r) => {
+      const n = r.guesses.length;
+      const verdict = (g) => g.exact ? `<span class="badge hot">✓ spot on</span>`
+        : g.in_top ? `<span class="badge hot">in your top ${fmt(n)} · really #${fmt(g.rank)}</span>`
+        : g.rank ? `<span class="badge">really #${fmt(g.rank)}</span>`
+        : `<span class="badge">not played lately</span>`;
+      const guessed = new Set(r.guesses.filter((g) => g.artist).map((g) => g.artist));
+      v.innerHTML = `${intro}
+        <div class="guess-score"><b>${fmt(r.in_top)}/${fmt(n)}</b>
+          <span>in your real top ${fmt(n)}${r.exact ? ` · ${fmt(r.exact)} in the exact spot` : ""}</span></div>
+        <div class="grid two">
+          <section><h2>Your guess</h2><ol class="quick-list guess-list">${r.guesses.map((g) => `<li class="${g.in_top ? "hit" : "miss"}">
+            <b>${esc(g.artist || g.guess)}</b><br><span class="muted">${g.plays ? `${fmt(g.plays)} play${g.plays === 1 ? "" : "s"}` : "0 plays"}</span>
+            ${verdict(g)}</li>`).join("")}</ol></section>
+          <section><h2>Who it really was</h2><ol class="quick-list guess-list actual">${r.actual.map((a) => `<li value="${esc(a.rank)}"
+            class="${guessed.has(a.artist) ? "hit" : ""}"><b>${esc(a.artist)}</b>
+            <span class="muted">· ${fmt(a.plays)} play${a.plays === 1 ? "" : "s"}</span>${guessed.has(a.artist) ? ` <span class="badge hot">you guessed</span>` : ""}</li>`).join("")}</ol>
+            ${r.artists > r.actual.length ? `<p class="muted">and ${fmt(r.artists - r.actual.length)} more artists.</p>` : ""}</section>
+        </div>
+        <div class="toolbar"><button class="btn" type="button" id="guess-again">Guess again</button></div>`;
+      wireRefresh();
+      $("#guess-again", v).addEventListener("click", showForm);
+    };
+    showForm();
   },
 
   async compare(v) {

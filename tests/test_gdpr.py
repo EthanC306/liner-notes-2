@@ -23,7 +23,8 @@ from helpers import EXTENDED_NAME, extended_rows, upload_files
 # Where each table holding a profile's rows appears in the export.
 EXPORTED = {"profiles": "profile", "accounts": "account", "plays": "plays", "playlist_tracks": "playlist_tracks",
             "local_tags": "local_tags", "mixtapes": "mixtapes", "spotify_snapshots": "spotify_snapshot",
-            "spotify_logins": "spotify_linked", "sessions": "sessions"}
+            "spotify_logins": "spotify_linked", "sessions": "sessions",
+            "spotify_recent_plays": "spotify_recent_plays"}
 # Tables deliberately left out of the export, and why.
 NOT_EXPORTED = {"oauth_states": "a Spotify login in progress: a ten-minute handshake, not data about the person"}
 PERSONAL_TABLES = {t.name for t in Base.metadata.sorted_tables if "profile_id" in t.c} | {"profiles"}

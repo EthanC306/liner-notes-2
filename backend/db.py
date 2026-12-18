@@ -178,6 +178,21 @@ class SpotifySnapshot(Base):
     fetched_at = Column(DateTime, default=utcnow)
 
 
+class RecentPlay(Base):
+    """Plays from Spotify's recently-played list, collected every time a snapshot is fetched. Spotify only ever
+    returns the last 50, so this is how plays build up into weeks of listening (the "guess your top artists" page
+    ranks them). Spotify plays one thing at a time per user, so played_at identifies a play; a later fetch that
+    overlaps an earlier one adds only the new plays. Every play counts, however short: Spotify doesn't say how long
+    it lasted."""
+    __tablename__ = "spotify_recent_plays"
+    profile_id = Column(Integer, ForeignKey("profiles.id", ondelete="CASCADE"), primary_key=True)
+    played_at = Column(DateTime, primary_key=True)
+    track = Column(String(300), nullable=False)
+    artist = Column(String(300), nullable=False)
+    album = Column(String(300))
+    uri = Column(String(64))
+
+
 class Play(Base):
     __tablename__ = "plays"
     id = Column(Integer, primary_key=True)
@@ -274,8 +289,8 @@ class Mixtape(Base):
 
 # Every table that holds one profile's own rows, children before parents. Shared caches (artist_info,
 # track_info, artist_top_tracks, artist_images) hold no personal data and are kept.
-PROFILE_TABLES = (AuthSession, OAuthState, Account, SpotifyLogin, SpotifySnapshot, Play, PlaylistTrack, LocalTag,
-                  Mixtape)
+PROFILE_TABLES = (AuthSession, OAuthState, Account, SpotifyLogin, SpotifySnapshot, RecentPlay, Play, PlaylistTrack,
+                  LocalTag, Mixtape)
 
 
 def lock_profile(s, profile_id: int) -> bool:

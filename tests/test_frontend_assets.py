@@ -171,7 +171,7 @@ def test_every_page_in_the_navigation_has_a_view():
     pages = set(re.findall(r'\{ id: "(\w+)", label: "[^"]+"(?:, filtered: true)? \}', sections))
     quick = set(re.search(r"const QUICK_PAGES = new Set\(\[(.*?)\]\)", app).group(1).replace('"', "").replace(" ", "")
                 .split(","))
-    assert len(pages) == 14
+    assert len(pages) == 15
     assert pages == view_names(app, "VIEWS")
     assert view_names(app, "QUICK_VIEWS") <= quick  # quick versions only for pages that work without history
 

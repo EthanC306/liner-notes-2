@@ -54,7 +54,7 @@ import spotify
 import stats
 from config import DEMO_FRIEND, DEMO_LISTENER, FRONTEND, ROOT, settings
 from db import (Account, AuthSession, LocalTag, Mixtape, Play, PlaylistTrack, Profile, RecentPlay, SessionLocal,
-                SpotifyLogin, SpotifySnapshot, delete_profile, engine, init_db, lock_profile, utcnow)
+                SongOfTheDay, SpotifyLogin, SpotifySnapshot, delete_profile, engine, init_db, lock_profile, utcnow)
 from parser import ExportError, parse_export
 from sessions import Auth, current_profile, get_db, optional_auth, writable_profile
 from validation import clean_text, track_uri
@@ -364,6 +364,11 @@ def _export_json(profile_id: int) -> Iterator[bytes]:
             "mixtapes": [{"title": m.title, "slug": m.slug, "created_at": _iso(m.created_at),
                           "tracks": json.loads(m.tracks)}
                          for m in s.scalars(select(Mixtape).where(Mixtape.profile_id == profile_id))],
+            "songs_of_the_day": [{"day": d.day.isoformat(), "track": d.track, "artist": d.artist, "album": d.album,
+                                  "track_id": d.track_id, "artist_id": d.artist_id, "album_id": d.album_id,
+                                  "image": d.image, "created_at": _iso(d.created_at)}
+                                 for d in s.scalars(select(SongOfTheDay).where(SongOfTheDay.profile_id == profile_id)
+                                                    .order_by(SongOfTheDay.day))],
         }
         buffer: list[str] = [json.dumps(head)[:-1]]  # the opening part, minus its closing brace
         size = len(buffer[0])

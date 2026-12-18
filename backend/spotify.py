@@ -32,7 +32,7 @@ import unicodedata
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
-from typing import Annotated
+from typing import Annotated, NamedTuple
 from urllib.parse import urlencode, urlsplit
 
 import httpx
@@ -47,8 +47,8 @@ import ratelimit
 import security
 import sessions
 from config import settings
-from db import (ArtistImage, OAuthState, PlaylistTrack, Profile, RecentPlay, SpotifyLogin, SpotifySnapshot,
-                lock_profile, upsert, utcnow)
+from db import (ArtistImage, OAuthState, PlaylistTrack, Profile, RecentPlay, SessionLocal, SpotifyLogin,
+                SpotifySnapshot, SpotifyToken, lock_profile, upsert, utcnow)
 from sessions import Auth, current_profile, get_db, optional_auth
 from validation import clean_text, track_uri, year_of
 
@@ -123,21 +123,44 @@ def _smallest_image(images: object) -> str | None:
 
 
 # ---------- HTTP (kept small so tests can replace them) ----------
-def exchange_code(code: str, redirect_uri: str, code_verifier: str) -> str:
-    """Trade the authorization code for an access token (the PKCE token request: client_id + code_verifier)."""
-    if settings.spotify_fake:
-        return "fake-token"
-    r = httpx.post(TOKEN_URL, timeout=15, data={
-        "grant_type": "authorization_code", "code": code, "redirect_uri": redirect_uri,
-        "client_id": settings.spotify_client_id, "code_verifier": code_verifier})
+class Tokens(NamedTuple):
+    access: str
+    refresh: str | None  # None when Spotify sent none (a refresh may keep the old one)
+
+
+def _tokens(r: httpx.Response, what: str) -> Tokens:
     if r.status_code != 200:
-        log.warning("Spotify refused the token exchange (HTTP %s)", r.status_code)
-        raise SpotifyError("failed")
+        log.warning("Spotify refused the %s (HTTP %s)", what, r.status_code)
+        # 400/401 on a refresh: the token was revoked or expired for good, so stop using it.
+        raise SpotifyError("denied" if r.status_code in (400, 401) else "failed")
     data = r.json()
     token = data.get("access_token") if isinstance(data, dict) else None
     if not isinstance(token, str) or not token:
         raise SpotifyError("failed")
-    return token
+    refresh = data.get("refresh_token")
+    return Tokens(token, refresh if isinstance(refresh, str) and 0 < len(refresh) <= 1000 else None)
+
+
+def exchange_code(code: str, redirect_uri: str, code_verifier: str) -> Tokens:
+    """Trade the authorization code for tokens (the PKCE token request: client_id + code_verifier)."""
+    if settings.spotify_fake:
+        return Tokens("fake-token", "fake-refresh")
+    r = httpx.post(TOKEN_URL, timeout=15, data={
+        "grant_type": "authorization_code", "code": code, "redirect_uri": redirect_uri,
+        "client_id": settings.spotify_client_id, "code_verifier": code_verifier})
+    try:
+        return _tokens(r, "token exchange")
+    except SpotifyError:
+        raise SpotifyError("failed") from None  # at login a refusal is just a failed login
+
+
+def refresh_access(refresh_token: str) -> Tokens:
+    """A fresh access token from a stored refresh token (PKCE clients send client_id, no secret)."""
+    if settings.spotify_fake:
+        return Tokens("fake-token", None)
+    r = httpx.post(TOKEN_URL, timeout=15, data={
+        "grant_type": "refresh_token", "refresh_token": refresh_token, "client_id": settings.spotify_client_id})
+    return _tokens(r, "token refresh")
 
 
 def api_get(token: str, path: str, **params) -> dict:
@@ -406,6 +429,16 @@ def _played_at(value: object) -> str | None:
     return value if isinstance(value, str) and len(value) <= 40 else None
 
 
+def _recent_plays(token: str) -> list[dict]:
+    recent = []
+    for item in _items(api_get(token, "/me/player/recently-played", limit=50)):
+        if isinstance(item.get("track"), dict) and (played_at := _played_at(item.get("played_at"))):
+            track = _track(item["track"])
+            if track["track"]:
+                recent.append({**track, "played_at": played_at})
+    return recent
+
+
 def fetch_snapshot(token: str) -> tuple[dict, list[dict]]:
     """Returns (snapshot, playlist_tracks) for one connected user."""
     me = api_get(token, "/me")
@@ -415,12 +448,7 @@ def fetch_snapshot(token: str) -> tuple[dict, list[dict]]:
         tracks = [_track(t) for t in _items(api_get(token, "/me/top/tracks", time_range=rng, limit=50))]
         artists = [_artist(a) for a in _items(api_get(token, "/me/top/artists", time_range=rng, limit=50))]
         top[rng] = {"tracks": [t for t in tracks if t["track"]], "artists": [a for a in artists if a["artist"]]}
-    recent = []
-    for item in _items(api_get(token, "/me/player/recently-played", limit=50)):
-        if isinstance(item.get("track"), dict) and (played_at := _played_at(item.get("played_at"))):
-            track = _track(item["track"])
-            if track["track"]:
-                recent.append({**track, "played_at": played_at})
+    recent = _recent_plays(token)
 
     # Playlist songs are only readable for playlists the user owns or collaborates on.
     playlist_tracks, playlists = [], []
@@ -465,7 +493,8 @@ def quick_view(snapshot: dict) -> dict:
             "genres": genres.most_common(15), "decades": sorted(decades.items())}
 
 
-def _save_snapshot(s, profile_id: int, snapshot: dict, playlist_tracks: list[dict]) -> bool:
+def _save_snapshot(s, profile_id: int, snapshot: dict, playlist_tracks: list[dict],
+                   refresh_token: str | None = None) -> bool:
     """Store what Spotify sent; the caller commits. The profile is locked first (see db.lock_profile): the
     playlists are replaced, and two replacements running at once would both survive. Returns False, storing
     nothing, if the profile was erased meanwhile (from another tab, while Spotify answered)."""
@@ -478,11 +507,88 @@ def _save_snapshot(s, profile_id: int, snapshot: dict, playlist_tracks: list[dic
     if playlist_tracks:  # same table the export fills; a later export upload replaces these
         s.execute(delete(PlaylistTrack).where(PlaylistTrack.profile_id == profile_id))
         s.execute(insert(PlaylistTrack), [{**t, "profile_id": profile_id} for t in playlist_tracks])
-    # Recent plays accumulate: each fetch only sees the last 50, so keep every one seen (the guessing page ranks them).
+    _keep_recent(s, profile_id, snapshot["recent"])
+    if refresh_token:  # lets sync_recent keep pulling plays after this login
+        upsert(s, SpotifyToken, [{"profile_id": profile_id, "refresh_token": refresh_token, "synced_at": utcnow()}])
+    return True
+
+
+def _keep_recent(s, profile_id: int, recent: list[dict]) -> None:
+    """Recent plays accumulate: each fetch only sees the last 50, so keep every one seen (the guessing page ranks
+    them)."""
     upsert(s, RecentPlay, [{"profile_id": profile_id, "played_at": when, "track": t["track"], "artist": t["artist"],
                             "album": t["album"], "uri": t["uri"]}
-                           for t in snapshot["recent"] if (when := parse_played_at(t["played_at"]))])
+                           for t in recent if (when := parse_played_at(t["played_at"]))])
+
+
+# ---------- Background sync of recent plays ----------
+SYNC_EVERY = timedelta(minutes=10)  # 50 plays is ~2.5 hours of music, so nothing is missed between syncs
+SYNC_ON_VISIT = timedelta(minutes=2)  # the guessing page pulls first if the last sync is older than this
+SYNC_BATCH = 50  # profiles per maintenance pass
+
+
+def sync_recent(profile_id: int) -> bool:
+    """Pull the latest recently-played list for one profile with its stored refresh token. Returns True if new
+    data was stored. A token Spotify no longer accepts is deleted (the listener reconnects to start again)."""
+    with SessionLocal() as s:
+        row = s.get(SpotifyToken, profile_id)
+        if row is None:
+            return False
+        refresh = row.refresh_token
+    try:
+        tokens = refresh_access(refresh)
+        recent = _recent_plays(tokens.access)
+    except SpotifyError as e:
+        if e.code == "denied":
+            with SessionLocal() as s:
+                s.execute(delete(SpotifyToken).where(SpotifyToken.profile_id == profile_id,
+                                                     SpotifyToken.refresh_token == refresh))
+                s.commit()
+        return False
+    except (httpx.HTTPError, ValueError):
+        return False
+    with SessionLocal() as s:
+        if not lock_profile(s, profile_id):
+            return False
+        _keep_recent(s, profile_id, recent)
+        snap = s.get(SpotifySnapshot, profile_id)
+        if snap is not None:  # the quick pages list recent plays from the snapshot
+            data = json.loads(snap.data)
+            data["recent"] = recent
+            snap.data = json.dumps(data)
+        s.execute(SpotifyToken.__table__.update().where(SpotifyToken.profile_id == profile_id).values(
+            refresh_token=tokens.refresh or refresh, synced_at=utcnow()))
+        s.commit()
     return True
+
+
+def sync_due(now: datetime | None = None, limit: int = SYNC_BATCH) -> int:
+    """Sync every profile whose last sync is older than SYNC_EVERY (the maintenance thread calls this). Returns
+    how many were synced."""
+    if not settings.spotify_configured:
+        return 0
+    cutoff = (now or utcnow()) - SYNC_EVERY
+    with SessionLocal() as s:
+        due = list(s.scalars(select(SpotifyToken.profile_id)
+                             .where((SpotifyToken.synced_at.is_(None)) | (SpotifyToken.synced_at < cutoff))
+                             .order_by(SpotifyToken.synced_at.nulls_first()).limit(limit)))
+    return sum(sync_recent(pid) for pid in due)
+
+
+def last_synced(s, profile_id: int) -> datetime | None:
+    """When Spotify was last read for this profile: the later of the login snapshot and the background sync."""
+    snap = s.get(SpotifySnapshot, profile_id)
+    token = s.get(SpotifyToken, profile_id)
+    times = [t for t in (snap.fetched_at if snap else None, token.synced_at if token else None) if t]
+    return max(times) if times else None
+
+
+def _sync_if_stale(s, profile_id: int) -> None:
+    token = s.get(SpotifyToken, profile_id)
+    if token is not None and (token.synced_at is None or token.synced_at < utcnow() - SYNC_ON_VISIT):
+        s.rollback()  # end this read so the sync's own sessions see and write fresh rows
+        sync_recent(profile_id)
+        s.expire_all()
 
 
 def parse_played_at(value: str) -> datetime | None:
@@ -528,15 +634,52 @@ def recent_ranking(s, profile_id: int) -> tuple[list[dict], int, datetime]:
     return ranking, sum(r["plays"] for r in ranking), since
 
 
+def _edit_distance(a: str, b: str, cap: int) -> int:
+    """Levenshtein distance, giving up (returning cap + 1) once it must exceed cap."""
+    if abs(len(a) - len(b)) > cap:
+        return cap + 1
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, start=1):
+        cur = [i]
+        for j, cb in enumerate(b, start=1):
+            cur.append(min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (ca != cb)))
+        if min(cur) > cap:
+            return cap + 1
+        prev = cur
+    return prev[-1]
+
+
+def _typos_allowed(key: str) -> int:
+    """How many letters a guess may be off by: none for short names ("Muse" isn't "Mute"), one from 5 letters,
+    two from 10."""
+    return 0 if len(key) < 5 else 1 if len(key) < 10 else 2
+
+
+def _match(by_key: dict, key: str) -> dict | None:
+    """The artist a typed key means: an exact match, else the one closest within a typo or two. A guess that is
+    equally close to two artists matches neither, rather than picking one at random."""
+    if key in by_key:
+        return by_key[key]
+    cap = _typos_allowed(key)
+    if not cap:
+        return None
+    scored = sorted((_edit_distance(key, k, cap), k) for k in by_key)
+    close = [k for d, k in scored if d <= cap]
+    if not close or (len(close) > 1 and scored[0][0] == scored[1][0]):
+        return None
+    return by_key[close[0]]
+
+
 def score_guesses(ranking: list[dict], guesses: list[str]) -> list[dict]:
     """Each guess, in the order given, against the real ranking: its real rank (None if not played lately), whether
-    it's in the real top N (N = how many were guessed), and whether it's in exactly the spot guessed."""
+    it's in the real top N (N = how many were guessed), and whether it's in exactly the spot guessed. Small typos
+    still count ("Piece the Veil" is Pierce The Veil)."""
     by_key = {}
     for row in ranking:
         by_key.setdefault(_name_key(row["artist"]), row)
     out = []
     for position, guess in enumerate(guesses, start=1):
-        row = by_key.get(_name_key(guess))
+        row = _match(by_key, _name_key(guess))
         out.append({"position": position, "guess": guess, "artist": row["artist"] if row else None,
                     "rank": row["rank"] if row else None, "plays": row["plays"] if row else 0,
                     "in_top": bool(row) and row["rank"] <= len(guesses),
@@ -643,7 +786,8 @@ def callback(request: Request, state: str = "", code: str = "", error: str = "",
         return back("/", spotify_error="session")  # logged out, or into another profile, since starting
 
     try:
-        snapshot, playlist_tracks = fetch_snapshot(exchange_code(code, pending.redirect_uri, pending.code_verifier))
+        tokens = exchange_code(code, pending.redirect_uri, pending.code_verifier)
+        snapshot, playlist_tracks = fetch_snapshot(tokens.access)
     except SpotifyError as e:
         return back("/", spotify_error=e.code)
     except (httpx.HTTPError, ValueError):
@@ -655,7 +799,7 @@ def callback(request: Request, state: str = "", code: str = "", error: str = "",
         if not sid:
             return back("/", spotify_error="identity")
         profile = _login_profile(s, sid, snapshot["name"])
-        _save_snapshot(s, profile.id, snapshot, playlist_tracks)
+        _save_snapshot(s, profile.id, snapshot, playlist_tracks, tokens.refresh)
         sessions.replace_session(s, request, done, profile, sessions.KIND_ACCOUNT)  # commits
         return done
 
@@ -665,7 +809,7 @@ def callback(request: Request, state: str = "", code: str = "", error: str = "",
             s.scalar(select(SpotifyLogin.spotify_id).where(SpotifyLogin.profile_id == pid)) is None:
         s.add(SpotifyLogin(spotify_id=sid, profile_id=pid))  # lets them log in with Spotify next time
         newly_linked = True
-    if not _save_snapshot(s, pid, snapshot, playlist_tracks):
+    if not _save_snapshot(s, pid, snapshot, playlist_tracks, tokens.refresh):
         s.rollback()  # erased while Spotify answered: link nothing to it
         return back("/", spotify_error="session")
     try:
@@ -673,7 +817,7 @@ def callback(request: Request, state: str = "", code: str = "", error: str = "",
     except IntegrityError:  # linked elsewhere a moment ago: keep the snapshot, skip the link
         s.rollback()
         newly_linked = False
-        if not _save_snapshot(s, pid, snapshot, playlist_tracks):
+        if not _save_snapshot(s, pid, snapshot, playlist_tracks, tokens.refresh):
             s.rollback()
             return back("/", spotify_error="session")
         s.commit()
@@ -719,16 +863,19 @@ def _iso(value: datetime | None) -> str | None:
 @router.get("/guess")
 def guess_status(profile: Profile = Depends(current_profile), s=Depends(get_db)):
     """What the guessing page knows before you guess: how many plays it has to go on, never who they're by."""
-    snap = _connected_snapshot(s, profile)
-    _, plays, since = recent_ranking(s, profile.id)
+    _connected_snapshot(s, profile)
+    pid = profile.id
+    _sync_if_stale(s, pid)
+    _, plays, since = recent_ranking(s, pid)
     return {"window_days": GUESS_WINDOW_DAYS, "since": _iso(since), "plays": plays, "max_guesses": MAX_GUESSES,
-            "tracked_since": _iso(_recent_plays_since(s, profile.id)), "fetched_at": _iso(snap.fetched_at)}
+            "tracked_since": _iso(_recent_plays_since(s, pid)), "fetched_at": _iso(last_synced(s, pid)),
+            "auto_sync": s.get(SpotifyToken, pid) is not None}
 
 
 @router.post("/guess")
 def guess(body: GuessIn, profile: Profile = Depends(current_profile), s=Depends(get_db)):
     """Your guess at who you've played most lately (in order), against who it really was. Nothing is stored."""
-    snap = _connected_snapshot(s, profile)
+    _connected_snapshot(s, profile)
     guesses = [g for g in (clean_text(a, 300) for a in body.artists) if g]
     if not guesses:
         raise HTTPException(422, "Type at least one artist.")
@@ -738,6 +885,7 @@ def guess(body: GuessIn, profile: Profile = Depends(current_profile), s=Depends(
     ranking, plays, since = recent_ranking(s, profile.id)
     scored = score_guesses(ranking, guesses)
     return {"window_days": GUESS_WINDOW_DAYS, "since": _iso(since), "plays": plays, "artists": len(ranking),
-            "tracked_since": _iso(_recent_plays_since(s, profile.id)), "fetched_at": _iso(snap.fetched_at),
+            "tracked_since": _iso(_recent_plays_since(s, profile.id)),
+            "fetched_at": _iso(last_synced(s, profile.id)), "auto_sync": s.get(SpotifyToken, profile.id) is not None,
             "actual": [{k: r[k] for k in ("rank", "artist", "plays")} for r in ranking[:ACTUAL_SHOWN]],
             "guesses": scored, "in_top": sum(g["in_top"] for g in scored), "exact": sum(g["exact"] for g in scored)}

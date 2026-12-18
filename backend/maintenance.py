@@ -9,7 +9,11 @@
   Profiles that can still be reached are never touched: accounts, Spotify-linked profiles, the shared demo, and
   profiles whose pre-session key hasn't been exchanged yet.
 
-Every step is an idempotent DELETE, so several processes running it at once is harmless.
+* Spotify's recently-played list is pulled for every connected listener whose last sync is older than
+  spotify.SYNC_EVERY. Spotify only returns the last 50 plays, so without this, plays between logins were lost.
+
+Every step is idempotent (a DELETE, or an upsert keyed by play time), so several processes running it at once is
+harmless.
 """
 from __future__ import annotations
 
@@ -65,8 +69,14 @@ def run_once(now: datetime | None = None) -> dict[str, int]:
                 delete_profile(s, pid)
                 s.commit()  # one profile per transaction: a failure leaves the others untouched
                 counts["guests"] += 1
+    import spotify  # deferred: spotify pulls in the web app's modules, which the tests load separately
+    try:
+        counts["spotify_synced"] = spotify.sync_due(now)
+    except Exception:  # Spotify being down must not stop the cleanup above from being reported
+        log.exception("Spotify sync failed")
+        counts["spotify_synced"] = 0
     if any(counts.values()):
-        log.info("Maintenance removed %s", ", ".join(f"{n} {kind}" for kind, n in counts.items() if n))
+        log.info("Maintenance: %s", ", ".join(f"{n} {kind}" for kind, n in counts.items() if n))
     return counts
 
 

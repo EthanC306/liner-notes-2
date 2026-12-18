@@ -110,6 +110,35 @@ async function connectSpotify(btn, report = toast) {
   catch (e) { report(e.message); btn.disabled = false; }
 }
 
+// "Data as of": how fresh the numbers are, so nobody has to re-upload just to find out.
+function ago(iso) {
+  const mins = Math.round((Date.now() - new Date(iso)) / 60000);
+  if (mins < 1) return "just now";
+  if (mins < 60) return `${mins} min ago`;
+  if (mins < 24 * 60) return `${Math.round(mins / 60)} h ago`;
+  return new Date(iso).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" });
+}
+
+function dataAsOfText(d) {
+  if (!d) return "";
+  const parts = [];
+  if (d.history_until) {
+    parts.push(`Uploaded history through ${new Date(d.history_until).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" })}`);
+  }
+  if (d.spotify_synced) {
+    parts.push(`Spotify synced ${ago(d.spotify_synced)}${d.spotify_auto_sync ? " (syncs on its own)" : " (reconnect Spotify to keep it syncing)"}`);
+  }
+  return parts.length ? `Data as of: ${parts.join(" · ")}` : "";
+}
+
+function fillDataAsOf() {
+  const el = $("#data-asof");
+  if (!el) return;
+  const text = dataAsOfText(me && me.data_as_of);
+  el.textContent = text;
+  el.hidden = !text;
+}
+
 // ---------- Sessions ----------
 // Call whenever the person behind the page changes. `next` is the new /api/me summary, or null for logged out.
 function switchSession(next) {
@@ -559,6 +588,9 @@ function renderRoute({ sec, page }) {
   $("#landing").hidden = true; $("#app").hidden = false;
   document.title = `${page.id === "home" ? "Home" : page.label} · Liner Notes`;
   $("#page-title").textContent = sec.id === "home" ? "Home" : sec.label;
+  fillDataAsOf();
+  const gen = sessionGen;
+  refreshMe().then(() => { if (gen === sessionGen) fillDataAsOf(); });  // not awaited: a sync may have landed
   $("#side-nav").querySelectorAll("a").forEach((a) => a.classList.toggle("active", a.dataset.sec === sec.id));
   // Sub-tabs only for the current section (none for Home).
   const tabs = $("#tabs");
@@ -1248,11 +1280,13 @@ const VIEWS = {
     }
     const basis = `${fmt(info.plays)} play${info.plays === 1 ? "" : "s"} since ${day(info.since)}
       ${info.tracked_since && new Date(info.tracked_since) > new Date(info.since) ? `(tracked from ${day(info.tracked_since)})` : ""}.
-      Last pulled from Spotify ${info.fetched_at ? day(info.fetched_at) : "a while ago"}.`;
+      Last pulled from Spotify ${info.fetched_at ? ago(info.fetched_at) : "a while ago"}.`;
     const intro = `${head}<p class="muted">Rank the artists you think you've played most in the last
       ${fmt(info.window_days)} days, then reveal who it really was. Every play counts, however short.</p>
       <div class="toolbar guess-basis"><span class="muted">Based on ${basis}</span>${refreshBtn("Refresh from Spotify")}</div>
-      <p class="muted guess-note">Spotify only shares your last 50 plays at a time, so refresh every day or two to keep the month complete.</p>`;
+      <p class="muted guess-note">${info.auto_sync
+        ? "Your plays sync from Spotify on their own every few minutes."
+        : "Spotify only shares your last 50 plays at a time. Reconnect once and they'll sync on their own from then on."}</p>`;
     if (!info.plays) {
       v.innerHTML = `${intro}${empty(`No plays from the last ${fmt(info.window_days)} days yet. Refresh from Spotify to pull in your latest.`)}`;
       wireRefresh();

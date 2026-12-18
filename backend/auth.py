@@ -23,7 +23,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field
-from sqlalchemy import case, delete, select, update
+from sqlalchemy import case, delete, func, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
@@ -33,7 +33,8 @@ import ratelimit
 import security
 import sessions
 from config import LEGACY_DEMO_KEYS, settings
-from db import Account, LoginThrottle, Play, Profile, SpotifyLogin, SpotifySnapshot, engine, utcnow
+from db import (Account, LoginThrottle, Play, Profile, SpotifyLogin, SpotifySnapshot, SpotifyToken, engine,
+                utcnow)
 from sessions import Auth, get_db, optional_auth, require_auth
 from validation import clean_text, normalize_email, valid_email
 
@@ -98,7 +99,20 @@ def profile_summary(s, profile: Profile) -> dict:
         "spotify": s.scalar(select(SpotifySnapshot.profile_id).where(SpotifySnapshot.profile_id == profile.id))
         is not None,
         "share_code": profile.share_code,
+        "data_as_of": data_as_of(s, profile.id),
     }
+
+
+def data_as_of(s, profile_id: int) -> dict:
+    """How fresh the numbers are, for the "Data as of" line on every page: the newest play in the uploaded export,
+    the last time Spotify was read, and whether Spotify keeps syncing on its own."""
+    last_play = s.scalar(select(func.max(Play.played_at)).where(Play.profile_id == profile_id))
+    snap = s.get(SpotifySnapshot, profile_id)
+    token = s.get(SpotifyToken, profile_id)
+    synced = [t for t in (snap.fetched_at if snap else None, token.synced_at if token else None) if t]
+    iso = lambda v: v.isoformat() + "Z" if v else None  # noqa: E731
+    return {"history_until": iso(last_play), "spotify_synced": iso(max(synced) if synced else None),
+            "spotify_auto_sync": token is not None}
 
 
 def _new_password(raw: str, *context: str) -> str:

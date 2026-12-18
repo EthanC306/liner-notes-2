@@ -193,6 +193,17 @@ class RecentPlay(Base):
     uri = Column(String(64))
 
 
+class SpotifyToken(Base):
+    """What lets the server keep reading a connected listener's recently-played list after they log in: Spotify's
+    refresh token. Spotify only ever returns the last 50 plays, so without a background sync every play older than
+    that is lost before anyone looks. Deleted with the profile, and once Spotify stops accepting it (access
+    revoked). Never included in the data export: it is a credential."""
+    __tablename__ = "spotify_tokens"
+    profile_id = Column(Integer, ForeignKey("profiles.id", ondelete="CASCADE"), primary_key=True)
+    refresh_token = Column(String(1000), nullable=False)
+    synced_at = Column(DateTime)  # the last time recent plays were pulled with it; None = never yet
+
+
 class Play(Base):
     __tablename__ = "plays"
     id = Column(Integer, primary_key=True)
@@ -332,8 +343,8 @@ class SongOfTheDay(Base):
 
 # Every table that holds one profile's own rows, children before parents. Shared caches (artist_info,
 # track_info, artist_top_tracks, artist_images) hold no personal data and are kept.
-PROFILE_TABLES = (AuthSession, OAuthState, Account, SpotifyLogin, SpotifySnapshot, RecentPlay, Play, PlaylistTrack,
-                  LocalTag, Mixtape, SongOfTheDay, Swipe)
+PROFILE_TABLES = (AuthSession, OAuthState, Account, SpotifyLogin, SpotifySnapshot, SpotifyToken, RecentPlay, Play,
+                  PlaylistTrack, LocalTag, Mixtape, SongOfTheDay, Swipe)
 
 
 def lock_profile(s, profile_id: int) -> bool:

@@ -25,7 +25,7 @@ import spotify
 from config import settings
 from conftest import PASSWORD, unique_email
 from db import (Account, ArtistImage, AuthSession, Base, OAuthState, PlaylistTrack, Profile, RecentPlay, SessionLocal,
-                SpotifyLogin, SpotifySnapshot, delete_profile, utcnow)
+                SpotifyLogin, SpotifySnapshot, SpotifyToken, delete_profile, utcnow)
 from helpers import basic_rows, upload_files
 
 REDIRECT = "http://testserver/api/spotify/callback"
@@ -54,12 +54,20 @@ class FakeSpotify:
         self.calls: list = []  # (token, path, params) of every Web API request
         self.exchange_error: Exception | None = None
         self.api_error: Exception | None = None
+        self.refreshes: list = []  # refresh tokens used by the background sync
+        self.refresh_error: Exception | None = None
 
-    def exchange_code(self, code: str, redirect_uri: str, code_verifier: str) -> str:
+    def exchange_code(self, code: str, redirect_uri: str, code_verifier: str) -> spotify.Tokens:
         self.exchanges.append((code, redirect_uri, code_verifier))
         if self.exchange_error:
             raise self.exchange_error
-        return f"access-token-for-{code}"
+        return spotify.Tokens(f"access-token-for-{code}", f"refresh-token-{len(self.exchanges)}")  # stored: unlike the code
+
+    def refresh_access(self, refresh_token: str) -> spotify.Tokens:
+        self.refreshes.append(refresh_token)
+        if self.refresh_error:
+            raise self.refresh_error
+        return spotify.Tokens(f"access-from-{refresh_token}", None)
 
     def api_get(self, token: str, path: str, **params) -> dict:
         self.calls.append((token, path, params))
@@ -85,6 +93,7 @@ def fake(monkeypatch):
     double = FakeSpotify()
     monkeypatch.setattr(spotify, "exchange_code", double.exchange_code)
     monkeypatch.setattr(spotify, "api_get", double.api_get)
+    monkeypatch.setattr(spotify, "refresh_access", double.refresh_access)
     return double
 
 
@@ -619,7 +628,7 @@ def live(monkeypatch):
 def test_token_request(live, monkeypatch):
     post = Recorder(200, {"access_token": "tok", "token_type": "Bearer", "expires_in": 3600})
     monkeypatch.setattr(spotify.httpx, "post", post)
-    assert spotify.exchange_code("the-code", REDIRECT, "the-verifier") == "tok"
+    assert spotify.exchange_code("the-code", REDIRECT, "the-verifier") == ("tok", None)
     ((url, kwargs),) = post.requests
     assert url == spotify.TOKEN_URL and 0 < kwargs["timeout"] <= 30
     assert kwargs["data"] == {"grant_type": "authorization_code", "code": "the-code", "redirect_uri": REDIRECT,
@@ -846,3 +855,87 @@ def test_guess_needs_spotify_and_sensible_input(client, fake, user):
 
 def test_guess_needs_a_session(client):
     assert guess(client, "A").status_code == 401
+
+
+# ---------- background sync of recent plays ----------
+def _profile_of(fake) -> int:
+    with SessionLocal() as s:
+        return s.get(SpotifyLogin, fake.me["id"]).profile_id
+
+
+def _age_sync(profile_id: int, minutes: int) -> None:
+    with SessionLocal() as s:
+        s.get(SpotifyToken, profile_id).synced_at = utcnow() - timedelta(minutes=minutes)
+        s.commit()
+
+
+def test_recent_plays_keep_syncing_after_login(client, fake):
+    """Spotify only returns the last 50 plays, so plays between logins used to be lost: an album played the day
+    after logging in never showed up. Now the refresh token from login keeps pulling them in."""
+    fake.recent = plays_by("Title Fight", hours_ago=30)
+    assert log_in(client) == CONNECTED
+    pid = _profile_of(fake)
+    with SessionLocal() as s:
+        refresh = s.get(SpotifyToken, pid).refresh_token
+    assert refresh.startswith("refresh-token-")
+
+    fake.recent = plays_by(*["Free Throw"] * 10)  # the whole album, played after logging in
+    assert spotify.sync_due() == 0  # just synced at login: not due yet
+    _age_sync(pid, 11)
+    assert spotify.sync_due() >= 1
+    assert fake.refreshes[-1] == refresh
+    body = guess(client, "Free Throw").json()
+    assert body["guesses"][0]["plays"] == 10 and body["guesses"][0]["rank"] == 1
+    assert body["auto_sync"] is True
+
+    # The guessing page also pulls first when the last sync is a few minutes old.
+    fake.recent = plays_by("Mom Jeans.", "Mom Jeans.", hours_ago=0) + fake.recent
+    _age_sync(pid, 3)
+    assert client.get("/api/spotify/guess").json()["plays"] == 13
+
+    as_of = client.get("/api/me").json()["data_as_of"]
+    assert as_of["spotify_auto_sync"] is True and as_of["spotify_synced"] and as_of["history_until"] is None
+
+
+def test_a_revoked_token_is_dropped(client, fake):
+    assert log_in(client) == CONNECTED
+    pid = _profile_of(fake)
+    _age_sync(pid, 60)
+    fake.refresh_error = spotify.SpotifyError("failed")  # a hiccup: keep the token and try again later
+    assert spotify.sync_recent(pid) is False
+    with SessionLocal() as s:
+        assert s.get(SpotifyToken, pid) is not None
+    fake.refresh_error = spotify.SpotifyError("denied")  # access revoked in Spotify's settings
+    assert spotify.sync_recent(pid) is False
+    with SessionLocal() as s:
+        assert s.get(SpotifyToken, pid) is None
+    assert client.get("/api/me").json()["data_as_of"]["spotify_auto_sync"] is False
+
+
+def test_token_refresh_request(live, monkeypatch):
+    post = Recorder(200, {"access_token": "new", "refresh_token": "rotated"})
+    monkeypatch.setattr(spotify.httpx, "post", post)
+    assert spotify.refresh_access("old") == ("new", "rotated")
+    ((url, kwargs),) = post.requests
+    assert kwargs["data"] == {"grant_type": "refresh_token", "refresh_token": "old", "client_id": "cid"}
+    monkeypatch.setattr(spotify.httpx, "post", Recorder(400, {"error": "invalid_grant"}))
+    with pytest.raises(spotify.SpotifyError) as e:
+        spotify.refresh_access("old")
+    assert e.value.code == "denied"
+
+
+def test_guesses_forgive_small_typos():
+    ranking = [{"rank": 1, "artist": "Title Fight", "plays": 13, "last": 1},
+               {"rank": 2, "artist": "Pierce The Veil", "plays": 3, "last": 2},
+               {"rank": 3, "artist": "Muse", "plays": 2, "last": 3},
+               {"rank": 4, "artist": "Brand New", "plays": 1, "last": 5},
+               {"rank": 4, "artist": "Grand Now", "plays": 1, "last": 5}]
+    by_guess = {g["guess"]: g["artist"] for g in spotify.score_guesses(
+        ranking, ["Piece the Veil", "Titel Fight", "Mute", "Brand Mew", "Taylor Swift"])}
+    assert by_guess == {"Piece the Veil": "Pierce The Veil",  # one letter off
+                        "Titel Fight": "Title Fight",  # two swapped letters
+                        "Mute": None,  # short names must be exact
+                        "Brand Mew": "Brand New",  # closer to Brand New than to Grand Now
+                        "Taylor Swift": None}
+    tie = [{"rank": 1, "artist": "Bandaa", "plays": 1, "last": 2}, {"rank": 1, "artist": "Bandbb", "plays": 1, "last": 2}]
+    assert spotify.score_guesses(tie, ["Bandab"])[0]["artist"] is None  # equally close to both: no guess made for you

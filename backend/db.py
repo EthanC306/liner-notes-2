@@ -290,7 +290,7 @@ class Mixtape(Base):
 class Swipe(Base):
     """A like or a pass on a recommended song (the Swipe page). Recommendations are names (Last.fm similar artists
     and their top tracks), so songs are identified by name too: track_key is the normalized "artist\\ttrack"
-    (swipe.track_key), and a song can be swiped once per profile. The Spotify ids stay empty until track search
+    (taste.track_key), and a song can be swiped once per profile. The Spotify ids stay empty until track search
     can fill them. taste.py turns these rows into the boosts and penalties recommend.candidates applies."""
     __tablename__ = "swipes"
     id = Column(Integer, primary_key=True)

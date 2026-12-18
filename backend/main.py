@@ -164,15 +164,17 @@ def _write_lock(s, profile: Profile) -> None:
 
 
 # ---------- uploads ----------
-def store_history(s, profile: Profile, plays: list[dict], playlist_tracks: list[dict], extended: bool) -> None:
+def store_history(s, profile: Profile, plays: list[dict], playlist_tracks: list[dict], extended: bool) -> int:
     """Merge parsed history into a profile; the caller commits. Plays are deduplicated on (time, track, artist),
     so uploading an export twice, or adding extended history later, merges cleanly. Playlists are a snapshot of
-    the latest export, so they replace the old ones.
+    the latest export, so they replace the old ones. Returns how many plays were new.
 
     Uploads to one profile are stored one at a time (lock_profile): the same export sent from two tabs, or two
     parts of one export sent at once, would otherwise deadlock on Postgres or double the playlists."""
     _write_lock(s, profile)
     profile.has_extended = bool(profile.has_extended or extended)
+    count = select(func.count()).select_from(Play).where(Play.profile_id == profile.id)
+    before = s.scalar(count)  # counted under the write lock, so no other upload can change it in between
     add_plays = dialect_insert(s, Play).on_conflict_do_nothing(
         index_elements=["profile_id", "played_at", "track", "artist"])
     for chunk in _chunks(plays, INSERT_BATCH):
@@ -181,6 +183,7 @@ def store_history(s, profile: Profile, plays: list[dict], playlist_tracks: list[
         s.execute(delete(PlaylistTrack).where(PlaylistTrack.profile_id == profile.id))
         for chunk in _chunks(playlist_tracks, INSERT_BATCH):
             s.execute(insert(PlaylistTrack), [{**t, "profile_id": profile.id} for t in chunk])
+    return s.scalar(count) - before
 
 
 async def _read_upload(request: Request) -> tuple[list[tuple[str, bytes]], str]:
@@ -207,8 +210,9 @@ async def _read_upload(request: Request) -> tuple[list[tuple[str, bytes]], str]:
 
 def _ingest(request: Request, response: Response, s, current: Auth | None, blobs: list, name: str) -> dict:
     s.commit()  # end the read transaction from the session lookup: parsing can take a while
+    skipped: list[str] = []
     try:
-        plays, playlist_tracks, extended = parse_export(blobs)
+        plays, playlist_tracks, extended = parse_export(blobs, skipped)
     except ExportError as e:
         raise HTTPException(400, str(e)) from None
     blobs.clear()  # parse_export already let each raw file go as it was read; make sure none are left
@@ -222,15 +226,16 @@ def _ingest(request: Request, response: Response, s, current: Auth | None, blobs
         profile = Profile(name=name or "Listener", share_code=auth.new_share_code())
         s.add(profile)
         s.flush()
-    store_history(s, profile, plays, playlist_tracks, extended)
+    added = store_history(s, profile, plays, playlist_tracks, extended)
     if created:
         sessions.replace_session(s, request, response, profile, sessions.KIND_GUEST)  # commits with the data
     else:
         s.commit()
         recommend.answers.forget(profile.id)
     enrich.schedule(profile.id)
-    return {"name": profile.name, "plays_parsed": len(plays), "playlist_tracks": len(playlist_tracks),
-            "extended": bool(profile.has_extended), "new_profile": created}
+    return {"name": profile.name, "plays_parsed": len(plays), "plays_added": added,
+            "playlist_tracks": len(playlist_tracks), "extended": bool(profile.has_extended), "new_profile": created,
+            "skipped_files": skipped}
 
 
 @app.post("/api/upload", max_body_size=settings.max_upload_bytes,

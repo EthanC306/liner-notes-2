@@ -198,7 +198,10 @@ async def _read_upload(request: Request) -> tuple[list[tuple[str, bytes]], str]:
             files = [f for f in form.getlist("files") if isinstance(f, UploadFile)]
             if not files:
                 raise HTTPException(400, "Choose your Spotify export (the .zip, or the JSON files in it) to upload.")
-            blobs = [(clean_text(f.filename, 255), await f.read()) for f in files]
+            blobs = []
+            for f in files:  # close each part once read, so its spooled copy is freed before the next is read
+                blobs.append((clean_text(f.filename, 255), await f.read()))
+                await f.close()
             name = form.get("name")
     except StarletteHTTPException as e:  # the body limit (413) and malformed or oversized forms (400)
         if e.status_code == 413:
@@ -214,7 +217,7 @@ def _ingest(request: Request, response: Response, s, current: Auth | None, blobs
         plays, playlist_tracks, extended = parse_export(blobs)
     except ExportError as e:
         raise HTTPException(400, str(e)) from None
-    blobs.clear()  # the raw files aren't needed past parsing; let them go now
+    blobs.clear()  # parse_export already let each raw file go as it was read; make sure none are left
     if not plays and not playlist_tracks:
         raise HTTPException(400, "No Spotify streaming history or playlists found in those files.")
 

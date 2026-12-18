@@ -347,6 +347,50 @@ def test_failed_lastfm_lookups_are_not_cached_as_empty(monkeypatch, status, body
             assert info.looked_up and (info.genres, info.similar) == cached
 
 
+
+@pytest.mark.parametrize("status,body,cached", [
+    (503, {"error": "Your requests are exceeding the allowable rate limit."}, None),
+    (502, "<html>bad gateway</html>", None),
+    (200, {"error": "Invalid query"}, None),
+    ("timeout", None, None),
+    (200, {"recordings": []}, (True, None)),
+    (200, {"recordings": [{"first-release-date": "0000"}, {"title": "no date"}]}, (True, None)),
+    (200, {"recordings": [{"first-release-date": "2004-05-01"}, {"first-release-date": "1999"}]}, (True, 1999)),
+], ids=["rate-limit", "outage", "error-body", "timeout", "no-recordings", "no-year", "ok"])
+def test_failed_musicbrainz_lookups_are_not_cached_as_no_year(monkeypatch, status, body, cached):
+    """A timeout or rate limit must leave the track to be asked again, not record it as having no year forever;
+    a real "MusicBrainz has no year" is cached like any answer."""
+    monkeypatch.setattr(settings, "lastfm_api_key", "")
+    monkeypatch.setattr(settings, "musicbrainz_enabled", True)
+    monkeypatch.setattr(enrich, "MUSICBRAINZ_INTERVAL", 0)
+
+    class Answer:
+        status_code = status
+
+        def json(self):
+            if isinstance(body, str):
+                raise ValueError("not JSON")
+            return body
+
+    def fake_get(url, **_kwargs):
+        assert url.startswith("https://musicbrainz.org/")
+        if status == "timeout":
+            raise enrich.httpx.ReadTimeout("timed out")
+        return Answer()
+
+    monkeypatch.setattr(enrich.httpx, "get", fake_get)
+    artist = f"Some Band {uuid.uuid4().hex[:8]}"
+    pid = new_profile()
+    store(pid, plays(1, artist=artist))(threading.Barrier(1))
+    enrich.enrich_profile(pid)
+    with SessionLocal() as s:
+        info = s.get(TrackInfo, f"{artist}\tSong 0")
+        if cached is None:
+            assert info is None or not info.looked_up
+        else:
+            assert (info.looked_up, info.release_year) == cached
+
+
 def test_shared_cache_rows_are_updated_in_place(lookups, monkeypatch):
     """An upsert updates a cached row; it doesn't fail on it or leave the old value."""
     names = [f"Cached Artist {uuid.uuid4().hex[:8]}"]
@@ -423,6 +467,8 @@ def test_release_year_lookups_wait_their_turn(monkeypatch):
     sent = []
 
     class Answer:
+        status_code = 200
+
         def json(self):
             return {"recordings": [{"first-release-date": "1999-04-01"}]}
 

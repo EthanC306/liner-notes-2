@@ -27,7 +27,8 @@ EXPORTED = {"profiles": "profile", "accounts": "account", "plays": "plays", "pla
             "spotify_logins": "spotify_linked", "sessions": "sessions",
             "spotify_recent_plays": "spotify_recent_plays", "song_of_the_day": "songs_of_the_day"}
 # Tables deliberately left out of the export, and why.
-NOT_EXPORTED = {"oauth_states": "a Spotify login in progress: a ten-minute handshake, not data about the person"}
+NOT_EXPORTED = {"oauth_states": "a Spotify login in progress: a ten-minute handshake, not data about the person",
+                "spotify_tokens": "a credential (the plays it pulls in are exported as spotify_recent_plays)"}
 PERSONAL_TABLES = {t.name for t in Base.metadata.sorted_tables if "profile_id" in t.c} | {"profiles"}
 
 

@@ -115,7 +115,8 @@ def test_expired_credentials_are_deleted(world):
         s.commit()
 
     counts = maintenance.run_once(NOW)
-    assert counts == {"sessions": 2, "oauth_states": 1, "login_throttle": 2, "reset_tokens": 1, "guests": 0}
+    assert counts == {"sessions": 2, "oauth_states": 1, "login_throttle": 2, "reset_tokens": 1, "guests": 0,
+                      "spotify_synced": 0}
     with world.Session() as s:
         assert s.scalars(select(AuthSession.expires_at)).all() == [live_session, live_session]
         assert s.scalars(select(OAuthState.state_hash)).all() == ["2" * 64]

@@ -432,3 +432,18 @@ td.rank { font-family: var(--mono); color: var(--ink-2); width: 2.5rem; }
 .typing i:nth-child(2) { animation-delay: .15s; } .typing i:nth-child(3) { animation-delay: .3s; }
 @keyframes blink { 0%, 80%, 100% { opacity: .25; } 40% { opacity: 1; } }
 @media (prefers-reduced-motion: reduce) { .typing i { animation: none; } }
+
+/* Guess your top artists */
+.guess-basis { margin-bottom: 4px; }
+.guess-note { margin-top: 0; font-size: .78rem; }
+.guess-form { max-width: 520px; display: grid; gap: 12px; margin-top: 16px; }
+.guess-inputs { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
+.guess-inputs label { display: flex; align-items: center; gap: 10px; }
+.guess-inputs input { flex: 1; }
+.guess-num { font-family: var(--mono); color: var(--accent); width: 2.2em; }
+.guess-form .btn.primary { justify-self: start; }
+.guess-score { display: flex; align-items: baseline; gap: 14px; margin: 20px 0 24px; flex-wrap: wrap; }
+.guess-score b { font-size: clamp(3rem, 10vw, 5.5rem); font-weight: 900; letter-spacing: -.04em; color: var(--accent); line-height: 1; }
+.guess-score span { font-family: var(--mono); color: var(--ink-2); }
+.guess-list li.miss b { color: var(--ink-2); }
+.guess-list li.hit b { color: var(--accent); }

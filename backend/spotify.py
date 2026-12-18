@@ -27,15 +27,18 @@ import logging
 import re
 import threading
 import time
+import unicodedata
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
+from typing import Annotated
 from urllib.parse import urlencode, urlsplit
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import RedirectResponse
-from sqlalchemy import delete, insert, select
+from pydantic import BaseModel, Field
+from sqlalchemy import delete, func, insert, select
 from sqlalchemy.exc import IntegrityError
 
 import auth
@@ -43,8 +46,8 @@ import ratelimit
 import security
 import sessions
 from config import settings
-from db import (ArtistImage, OAuthState, PlaylistTrack, Profile, SpotifyLogin, SpotifySnapshot, lock_profile,
-                upsert, utcnow)
+from db import (ArtistImage, OAuthState, PlaylistTrack, Profile, RecentPlay, SpotifyLogin, SpotifySnapshot,
+                lock_profile, upsert, utcnow)
 from sessions import Auth, current_profile, get_db, optional_auth
 from validation import clean_text, track_uri, year_of
 
@@ -179,9 +182,10 @@ def _fake_get(path: str, params: dict) -> dict:
     if path == "/me/top/artists":
         shift = list(RANGES).index(params["time_range"]) * 2
         return {"items": [{"name": a, "genres": g, "images": []} for a, g in _FAKE_ARTISTS[shift:] + _FAKE_ARTISTS[:shift]]}
-    if path == "/me/player/recently-played":
-        return {"items": [{"track": _fake_track(*_FAKE_SONGS[i % len(_FAKE_SONGS)]),
-                           "played_at": f"2026-11-{14 - i // 4:02d}T{20 - i % 4 * 3:02d}:15:00Z"} for i in range(20)]}
+    if path == "/me/player/recently-played":  # the last few days, so the guessing page always has plays to rank
+        now = utcnow().replace(minute=15, second=0, microsecond=0)
+        return {"items": [{"track": _fake_track(*_FAKE_SONGS[i * i % len(_FAKE_SONGS)]),
+                           "played_at": (now - timedelta(hours=3 * i + 1)).isoformat() + "Z"} for i in range(20)]}
     if path == "/me/playlists":
         return {"items": [{"id": "fake1", "name": "Late night", "owner": {"id": "fake-user"}},
                           {"id": "fake2", "name": "Someone else's mix", "owner": {"id": "other"}}]}
@@ -400,7 +404,70 @@ def _save_snapshot(s, profile_id: int, snapshot: dict, playlist_tracks: list[dic
     if playlist_tracks:  # same table the export fills; a later export upload replaces these
         s.execute(delete(PlaylistTrack).where(PlaylistTrack.profile_id == profile_id))
         s.execute(insert(PlaylistTrack), [{**t, "profile_id": profile_id} for t in playlist_tracks])
+    # Recent plays accumulate: each fetch only sees the last 50, so keep every one seen (the guessing page ranks them).
+    upsert(s, RecentPlay, [{"profile_id": profile_id, "played_at": when, "track": t["track"], "artist": t["artist"],
+                            "album": t["album"], "uri": t["uri"]}
+                           for t in snapshot["recent"] if (when := parse_played_at(t["played_at"]))])
     return True
+
+
+def parse_played_at(value: str) -> datetime | None:
+    """Spotify's played_at ("2024-05-01T10:00:00.000Z") as naive UTC, like every DateTime column; None if it isn't
+    a timestamp."""
+    try:
+        when = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return when.astimezone(UTC).replace(tzinfo=None) if when.tzinfo else when
+
+
+# ---------- Guess your top artists ----------
+GUESS_WINDOW_DAYS = 30
+MAX_GUESSES = 5
+ACTUAL_SHOWN = 10
+
+
+def _name_key(name: str) -> str:
+    """How a typed guess is matched to an artist: case, accents, punctuation, spacing and a leading "the" don't
+    count, so "beyonce" finds "Beyoncé" and "weeknd" finds "The Weeknd"."""
+    plain = "".join(c for c in unicodedata.normalize("NFKD", name) if not unicodedata.combining(c)).casefold()
+    key = "".join(c for c in plain if c.isalnum() or c.isspace()).split()
+    if len(key) > 1 and key[0] == "the":
+        key = key[1:]
+    return "".join(key) or name.casefold().strip()  # a name of only symbols ("!!!") is matched as typed
+
+
+def recent_ranking(s, profile_id: int) -> tuple[list[dict], int, datetime]:
+    """Artists by plays over the last GUESS_WINDOW_DAYS, most first (ties: played most recently first). Each row
+    has `rank`, shared by artists tied on plays (1, 2, 2, 4), and `last` (the last position of its tie)."""
+    since = utcnow() - timedelta(days=GUESS_WINDOW_DAYS)
+    rows = s.execute(select(RecentPlay.artist, func.count(), func.max(RecentPlay.played_at))
+                     .where(RecentPlay.profile_id == profile_id, RecentPlay.played_at >= since)
+                     .group_by(RecentPlay.artist)).all()
+    rows.sort(key=lambda r: (-r[1], -r[2].timestamp(), r[0].casefold()))
+    ranking = []
+    for i, (artist, plays, _) in enumerate(rows, start=1):
+        rank = ranking[-1]["rank"] if ranking and ranking[-1]["plays"] == plays else i
+        ranking.append({"rank": rank, "artist": artist, "plays": plays})
+    for row in ranking:  # the last position each tie covers: a guess anywhere inside a tie is in the right spot
+        row["last"] = row["rank"] + sum(r["plays"] == row["plays"] for r in ranking) - 1
+    return ranking, sum(r["plays"] for r in ranking), since
+
+
+def score_guesses(ranking: list[dict], guesses: list[str]) -> list[dict]:
+    """Each guess, in the order given, against the real ranking: its real rank (None if not played lately), whether
+    it's in the real top N (N = how many were guessed), and whether it's in exactly the spot guessed."""
+    by_key = {}
+    for row in ranking:
+        by_key.setdefault(_name_key(row["artist"]), row)
+    out = []
+    for position, guess in enumerate(guesses, start=1):
+        row = by_key.get(_name_key(guess))
+        out.append({"position": position, "guess": guess, "artist": row["artist"] if row else None,
+                    "rank": row["rank"] if row else None, "plays": row["plays"] if row else 0,
+                    "in_top": bool(row) and row["rank"] <= len(guesses),
+                    "exact": bool(row) and row["rank"] <= position <= row["last"]})
+    return out
 
 
 # ---------- browser binding ----------
@@ -554,3 +621,49 @@ def quick(profile: Profile = Depends(current_profile), s=Depends(get_db)):
     if not snap:
         raise HTTPException(404, "Spotify isn't connected for this profile.")
     return {**quick_view(json.loads(snap.data)), "fetched_at": snap.fetched_at.isoformat() if snap.fetched_at else None}
+
+
+class GuessIn(BaseModel):
+    artists: Annotated[list[Annotated[str, Field(max_length=1000)]], Field(min_length=1, max_length=MAX_GUESSES)]
+
+
+def _recent_plays_since(s, profile_id: int) -> datetime | None:
+    return s.scalar(select(func.min(RecentPlay.played_at)).where(RecentPlay.profile_id == profile_id))
+
+
+def _connected_snapshot(s, profile: Profile) -> SpotifySnapshot:
+    snap = s.get(SpotifySnapshot, profile.id)
+    if not snap:
+        raise HTTPException(404, "Spotify isn't connected for this profile.")
+    return snap
+
+
+def _iso(value: datetime | None) -> str | None:
+    return value.isoformat() + "Z" if value else None
+
+
+@router.get("/guess")
+def guess_status(profile: Profile = Depends(current_profile), s=Depends(get_db)):
+    """What the guessing page knows before you guess: how many plays it has to go on, never who they're by."""
+    snap = _connected_snapshot(s, profile)
+    _, plays, since = recent_ranking(s, profile.id)
+    return {"window_days": GUESS_WINDOW_DAYS, "since": _iso(since), "plays": plays, "max_guesses": MAX_GUESSES,
+            "tracked_since": _iso(_recent_plays_since(s, profile.id)), "fetched_at": _iso(snap.fetched_at)}
+
+
+@router.post("/guess")
+def guess(body: GuessIn, profile: Profile = Depends(current_profile), s=Depends(get_db)):
+    """Your guess at who you've played most lately (in order), against who it really was. Nothing is stored."""
+    snap = _connected_snapshot(s, profile)
+    guesses = [g for g in (clean_text(a, 300) for a in body.artists) if g]
+    if not guesses:
+        raise HTTPException(422, "Type at least one artist.")
+    keys = [_name_key(g) for g in guesses]
+    if len(set(keys)) != len(keys):
+        raise HTTPException(422, "You guessed the same artist twice.")
+    ranking, plays, since = recent_ranking(s, profile.id)
+    scored = score_guesses(ranking, guesses)
+    return {"window_days": GUESS_WINDOW_DAYS, "since": _iso(since), "plays": plays, "artists": len(ranking),
+            "tracked_since": _iso(_recent_plays_since(s, profile.id)), "fetched_at": _iso(snap.fetched_at),
+            "actual": [{k: r[k] for k in ("rank", "artist", "plays")} for r in ranking[:ACTUAL_SHOWN]],
+            "guesses": scored, "in_top": sum(g["in_top"] for g in scored), "exact": sum(g["exact"] for g in scored)}

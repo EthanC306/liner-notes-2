@@ -23,7 +23,7 @@ import os
 import threading
 from collections.abc import Iterator, Sequence
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from typing import Annotated, Literal
 
 import starlette.formparsers
@@ -50,6 +50,7 @@ import ratelimit
 import recommend
 import security
 import sessions
+import song_of_the_day
 import spotify
 import stats
 from config import DEMO_FRIEND, DEMO_LISTENER, FRONTEND, ROOT, settings
@@ -529,6 +530,19 @@ def recommendations(ai: bool = True, seed: list[str] = Query(default=[]), genre:
         ratelimit.check("ai", f"profile:{profile.id}")
     seeds = [x for x in (clean_text(v, 300) for v in seed[:12]) if x]
     return recommend.recommend(s, profile.id, ai, seeds=seeds, genre=clean_text(genre, 100) or None)
+
+
+@app.get("/api/song-of-the-day")
+def song_of_the_day_route(day: Annotated[date | None, Query(alias="date")] = None,
+                          profile: Profile = Depends(current_profile), s=Depends(get_db)):
+    """Today's song of the day. `date`: the browser's local date (YYYY-MM-DD), which is never more than a day from
+    the server's UTC date in any time zone; without it, the UTC date."""
+    today = utcnow().date()
+    day = day or today
+    if abs(day - today) > timedelta(days=1):
+        raise HTTPException(422, "The date must be today's date where you are.")
+    ratelimit.check("lookup", f"profile:{profile.id}")  # the first visit of a day may ask Spotify
+    return song_of_the_day.for_day(s, profile.id, day)
 
 
 @app.get("/api/summary")

@@ -20,7 +20,8 @@ import song_of_the_day as sotd
 import spotify
 from config import settings
 from db import (ArtistInfo, ArtistTopTracks, Play, PlaylistTrack, Profile, RecentPlay, SessionLocal, SongOfTheDay,
-                SpotifySnapshot, delete_profile, upsert)
+                SpotifySnapshot, delete_profile, upsert, utcnow)
+from helpers import EXTENDED_NAME, extended_rows, upload_files
 
 DAY = date(2026, 12, 17)
 
@@ -314,3 +315,52 @@ def test_erasing_the_listener_erases_the_picks(catalog):
         delete_profile(s, me.id)
         s.commit()
         assert s.scalar(select(func.count()).select_from(SongOfTheDay).where(SongOfTheDay.profile_id == me.id)) == 0
+
+
+# ---------- GET /api/song-of-the-day ----------
+@pytest.fixture
+def listener(client, user, catalog):
+    """The logged-in `client`, with an uploaded history by one seed artist whose similar artists have songs."""
+    tag = uuid.uuid4().hex[:8]
+    seed, names = f"Api Seed {tag}", {k: f"Api {k} {tag}" for k in "AB"}
+    assert client.post("/api/upload", files=upload_files(extended_rows(10, artist=seed), EXTENDED_NAME)).status_code == 200
+    with SessionLocal() as s:
+        upsert(s, ArtistInfo, [{"artist": seed, "genres": "", "similar": "|".join(names.values()), "looked_up": True}])
+        upsert(s, ArtistTopTracks, [{"artist": n, "tracks": f"{k.lower()}1|{k.lower()}2"} for k, n in names.items()])
+        s.commit()
+    return names
+
+
+def test_the_route_needs_a_login(client):
+    assert client.get("/api/song-of-the-day").status_code == 401
+
+
+def test_the_route_gives_the_same_song_all_day(client, listener):
+    today = utcnow().date()
+    first = client.get("/api/song-of-the-day", params={"date": today.isoformat()}).json()
+    assert first["date"] == today.isoformat() and first["reason"] is None
+    assert (first["pick"]["artist"], first["pick"]["track"]) == (listener["A"], "a1")
+    assert client.get("/api/song-of-the-day", params={"date": today.isoformat()}).json() == first
+    assert client.get("/api/song-of-the-day").json() == first  # no date: the server's UTC date
+
+
+@pytest.mark.parametrize("offset", [-1, 1])
+def test_the_listeners_own_date_may_be_a_day_either_side_of_utc(client, listener, offset):
+    day = (utcnow().date() + timedelta(days=offset)).isoformat()
+    r = client.get("/api/song-of-the-day", params={"date": day})
+    assert r.status_code == 200 and r.json()["date"] == day and r.json()["pick"]
+
+
+@pytest.mark.parametrize("value", ["2", "-2", "not-a-date", "2026-13-01"])
+def test_other_dates_are_refused(client, listener, value):
+    day = (utcnow().date() + timedelta(days=int(value))).isoformat() if value.lstrip("-").isdigit() else value
+    assert client.get("/api/song-of-the-day", params={"date": day}).status_code == 422
+    with SessionLocal() as s:
+        assert not s.scalar(select(func.count()).select_from(SongOfTheDay)
+                            .where(SongOfTheDay.artist.in_(listener.values())))  # nothing was picked
+
+
+def test_the_route_explains_an_empty_day(client, user, catalog):
+    r = client.get("/api/song-of-the-day")
+    assert r.status_code == 200
+    assert r.json() == {"date": utcnow().date().isoformat(), "reason": "needs_history", "pick": None}

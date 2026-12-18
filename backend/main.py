@@ -24,6 +24,7 @@ import threading
 from collections.abc import Iterator, Sequence
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta
+from time import perf_counter
 from typing import Annotated, Literal
 
 import starlette.formparsers
@@ -213,17 +214,25 @@ async def _read_upload(request: Request) -> tuple[list[tuple[str, bytes]], str]:
     return blobs, clean_text(name if isinstance(name, str) else "", 80)
 
 
-def _ingest(request: Request, response: Response, s, current: Auth | None, blobs: list, name: str) -> dict:
+def _ingest(request: Request, response: Response, s, current: Auth | None, blobs: list, name: str,
+            read_seconds: float) -> dict:
     s.commit()  # end the read transaction from the session lookup: parsing can take a while
+    files, byte_count = len(blobs), sum(len(raw) for _, raw in blobs)
     skipped: list[str] = []
+    parse_started = perf_counter()
     try:
         plays, playlist_tracks, extended = parse_export(blobs, skipped)
     except ExportError as e:
+        # ExportError messages can contain filenames; only log a fixed category.
+        log.info("upload outcome=rejected reason=export_error")
         raise HTTPException(400, str(e)) from None
+    parse_seconds = perf_counter() - parse_started
     blobs.clear()  # parse_export already let each raw file go as it was read; make sure none are left
     if not plays and not playlist_tracks:
+        log.info("upload outcome=rejected reason=empty_export")
         raise HTTPException(400, "No Spotify streaming history or playlists found in those files.")
 
+    store_started = perf_counter()
     # Uploads merge into the logged-in profile. Without one, or in the shared demo, they start a guest profile.
     profile = current.profile if current is not None and not current.profile.is_demo else None
     created = profile is None
@@ -236,8 +245,12 @@ def _ingest(request: Request, response: Response, s, current: Auth | None, blobs
         sessions.replace_session(s, request, response, profile, sessions.KIND_GUEST)  # commits with the data
     else:
         s.commit()
+    store_seconds = perf_counter() - store_started
+    if not created:
         recommend.answers.forget(profile.id)
     enrich.schedule(profile.id)
+    log.info("upload outcome=success files=%d bytes=%d plays_parsed=%d read_s=%.3f parse_s=%.3f store_s=%.3f",
+             files, byte_count, len(plays), read_seconds, parse_seconds, store_seconds)
     return {"name": profile.name, "plays_parsed": len(plays), "plays_added": added,
             "playlist_tracks": len(playlist_tracks), "extended": bool(profile.has_extended), "new_profile": created,
             "skipped_files": skipped}
@@ -255,8 +268,10 @@ async def upload(request: Request, response: Response, current: Auth | None = De
         raise HTTPException(503, "Lots of uploads are being read right now. Try again in a minute.",
                             headers={"Retry-After": "30"})
     try:
+        read_started = perf_counter()
         blobs, name = await _read_upload(request)
-        return await run_in_threadpool(_ingest, request, response, s, current, blobs, name)
+        read_seconds = perf_counter() - read_started
+        return await run_in_threadpool(_ingest, request, response, s, current, blobs, name, read_seconds)
     finally:
         _upload_slots.release()
 

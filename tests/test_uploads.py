@@ -2,7 +2,9 @@
 bombs, lying archive headers, hostile JSON, wrong types and random garbage, and check that every failure is a
 clean 400 with a useful message, never a crash, a hang or unbounded memory."""
 import json
+import logging
 import os
+import re
 import struct
 import threading
 import zipfile
@@ -28,6 +30,29 @@ def assert_rejected(r, *words):
     detail = r.json()["detail"]
     for w in words:
         assert w in detail, detail
+
+
+def test_upload_logs_timings_without_export_details(client, caplog):
+    rows = basic_rows(3)
+    for row in rows:
+        row["trackName"] = "Private track"
+        row["artistName"] = "Private artist"
+    data = json.dumps(rows).encode()
+
+    with caplog.at_level(logging.INFO, logger="linernotes.api"):
+        assert upload(client, data, "private-history.json").status_code == 200
+        assert_rejected(upload(client, b"not a zip", "private-broken.zip"), "private-broken.zip")
+        assert_rejected(upload(client, b"[]", "private-empty.json"), "No Spotify streaming history")
+
+    messages = [r.getMessage() for r in caplog.records
+                if r.name == "linernotes.api" and r.getMessage().startswith("upload outcome=")]
+    assert len(messages) == 3
+    assert re.fullmatch(
+        rf"upload outcome=success files=1 bytes={len(data)} plays_parsed=3 "
+        r"read_s=\d+\.\d{3} parse_s=\d+\.\d{3} store_s=\d+\.\d{3}", messages[0],
+    )
+    assert messages[1:] == ["upload outcome=rejected reason=export_error",
+                            "upload outcome=rejected reason=empty_export"]
 
 
 # ---------- zip bombs ----------

@@ -54,7 +54,7 @@ import spotify
 import stats
 from config import DEMO_FRIEND, DEMO_LISTENER, FRONTEND, ROOT, settings
 from db import (Account, AuthSession, LocalTag, Mixtape, Play, PlaylistTrack, Profile, RecentPlay, SessionLocal,
-                SpotifyLogin, SpotifySnapshot, delete_profile, engine, init_db, lock_profile, utcnow)
+                SpotifyLogin, SpotifySnapshot, Swipe, delete_profile, engine, init_db, lock_profile, utcnow)
 from parser import ExportError, parse_export
 from sessions import Auth, current_profile, get_db, optional_auth, writable_profile
 from validation import clean_text, track_uri
@@ -377,6 +377,9 @@ def _export_json(profile_id: int) -> Iterator[bytes]:
             ("spotify_recent_plays", ("played_at", "track", "artist", "album", "uri"),
              select(RecentPlay.played_at, RecentPlay.track, RecentPlay.artist, RecentPlay.album, RecentPlay.uri)
              .where(RecentPlay.profile_id == profile_id).order_by(RecentPlay.played_at)),
+            ("swipes", ("swiped_at", "track", "artist", "album", "genre", "direction", "spotify_track_id"),
+             select(Swipe.swiped_at, Swipe.track, Swipe.artist, Swipe.album, Swipe.genre, Swipe.direction,
+                    Swipe.spotify_track_id).where(Swipe.profile_id == profile_id).order_by(Swipe.swiped_at, Swipe.id)),
         )
         for key, fields, query in tables:
             buffer.append(f',"{key}":[')

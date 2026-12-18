@@ -17,14 +17,14 @@ import main
 import spotify
 from config import settings
 from conftest import PASSWORD, unique_email
-from db import PROFILE_TABLES, Account, AuthSession, Base, Profile, SessionLocal
+from db import PROFILE_TABLES, Account, AuthSession, Base, Profile, SessionLocal, Swipe
 from helpers import EXTENDED_NAME, extended_rows, upload_files
 
 # Where each table holding a profile's rows appears in the export.
 EXPORTED = {"profiles": "profile", "accounts": "account", "plays": "plays", "playlist_tracks": "playlist_tracks",
             "local_tags": "local_tags", "mixtapes": "mixtapes", "spotify_snapshots": "spotify_snapshot",
             "spotify_logins": "spotify_linked", "sessions": "sessions",
-            "spotify_recent_plays": "spotify_recent_plays"}
+            "spotify_recent_plays": "spotify_recent_plays", "swipes": "swipes"}
 # Tables deliberately left out of the export, and why.
 NOT_EXPORTED = {"oauth_states": "a Spotify login in progress: a ten-minute handshake, not data about the person"}
 PERSONAL_TABLES = {t.name for t in Base.metadata.sorted_tables if "profile_id" in t.c} | {"profiles"}
@@ -73,6 +73,9 @@ def full_profile(client, user, monkeypatch, new_client):
     assert new_client().post("/api/auth/forgot", json={"email": user["email"]}).status_code == 200
     with SessionLocal() as s:
         profile_id = s.scalar(select(Account.profile_id).where(Account.email == user["email"]))
+        s.add(Swipe(profile_id=profile_id, track="Song 9", artist="Someone New", track_key="someone new\tsong 9",
+                    direction="like"))
+        s.commit()
     counts = rows_for(profile_id)
     assert all(counts.values()), counts  # the fixture really did fill every table
     return {"id": profile_id, "slug": slug, "phone": phone, **user}
@@ -95,6 +98,7 @@ def test_export_has_everything_but_credentials(client, full_profile):
     assert data["mixtapes"][0]["slug"] == full_profile["slug"] and data["local_tags"] == [
         {"artist": "Artist", "city": "Athens"}]
     assert data["spotify_snapshot"]["top"] and len(data["sessions"]) == counts["sessions"] == 2
+    assert [(w["track"], w["artist"], w["direction"]) for w in data["swipes"]] == [("Song 9", "Someone New", "like")]
     # No credential, in any form: password hash, token digests, reset or legacy key hashes.
     with SessionLocal() as s:
         account = s.scalar(select(Account).where(Account.profile_id == full_profile["id"]))

@@ -156,6 +156,25 @@ def test_nested_zips_and_other_files_are_ignored(client):
     assert_rejected(upload(client, outer), "No Spotify streaming history")
 
 
+def test_multi_file_upload_skips_pdf_and_empty_files(client):
+    files = [("files", (BASIC_NAME, GOOD, "application/octet-stream")),
+             ("files", ("ReadMeFirst_ExtendedStreamingHistory.pdf", b"%PDF-1.4 hi", "application/pdf")),
+             ("files", ("empty.json", b"", "application/json"))]
+    r = client.post("/api/upload", files=files)
+    assert r.status_code == 200, r.text
+    assert r.json()["plays_parsed"] == 3
+    assert sorted(r.json()["skipped_files"]) == ["ReadMeFirst_ExtendedStreamingHistory.pdf", "empty.json"]
+
+
+def test_multi_file_upload_with_nothing_usable_is_rejected(client):
+    files = [("files", ("a.pdf", b"%PDF", "application/pdf")), ("files", ("b.txt", b"hi", "text/plain"))]
+    assert_rejected(client.post("/api/upload", files=files), "No Spotify streaming history")
+
+
+def test_single_pdf_upload_still_gets_the_clear_error(client):
+    assert_rejected(upload(client, b"%PDF-1.4", "ReadMe.pdf"), ".zip or .json")
+
+
 @pytest.mark.parametrize("blob", [b"", b"PK", b"PK\x05\x06" + b"\x00" * 18, os.urandom(4096), b"\x00" * 1000])
 def test_garbage_zips(client, blob):
     r = upload(client, blob)

@@ -309,6 +309,26 @@ td.rank { font-family: var(--mono); color: var(--ink-2); width: 2.5rem; }
 .home-card .muted { margin: 0; font-size: .85rem; }
 .home-cta { margin-top: auto; padding-top: 10px; font-family: var(--mono); font-size: .75rem; color: var(--accent); }
 
+/* ---------- Song of the day: a card in the sidebar; on narrow screens, at the top of Home instead ---------- */
+.sotd { display: flex; flex-direction: column; gap: 6px; padding: 12px; color: var(--ink); background: var(--paper);
+  border: 1px solid var(--rule); border-top: 3px solid var(--accent); border-radius: 4px; }
+.sotd[hidden] { display: none; }
+.sotd .kicker { margin: 0; }
+.sotd-main { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.sotd-cover { position: relative; flex: none; display: grid; place-items: center; width: 64px; height: 64px;
+  border-radius: 3px; overflow: hidden; background: var(--paper-2); color: var(--ink-2); font-size: 1.4rem; }
+.sotd-cover img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+.sotd h3 { font-size: 1rem; line-height: 1.2; margin: 0; overflow-wrap: anywhere; }
+.sotd .muted { margin: 2px 0 0; font-size: .78rem; overflow-wrap: anywhere; }
+.sotd .sotd-album { margin: 0; }
+.sotd .home-cta { margin-top: 0; padding-top: 4px; text-decoration: none; }
+.sotd .home-cta:hover { text-decoration: underline; }
+.home-sotd { display: none; margin-bottom: 20px; }
+@media (max-width: 800px) {
+  .side-sotd { display: none; }
+  .home-sotd:not([hidden]) { display: flex; }
+}
+
 /* ---------- Quick setup (Spotify) ---------- */
 .quick-setup { display: grid; gap: 8px; margin-bottom: 8px; }
 .quick-setup h2 { font-size: 1.35rem; margin: 0; }

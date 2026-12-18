@@ -433,7 +433,8 @@ The ones you're most likely to set (the full list is in [`.env.example`](.env.ex
 
 Without Last.fm, real uploads won't have genres, recommendations, or the genre half of eras (the demo
 has its metadata seeded). Without `ANTHROPIC_API_KEY`, the summary uses a template, recommendations show
-similarity reasons instead of AI-written explanations, and the "Ask your data" chat is off.
+similarity reasons instead of AI-written explanations. If a listener sends a question while chat is off, the
+chat panel says it isn't available.
 
 ### Spotify: a plain error page after Connect
 

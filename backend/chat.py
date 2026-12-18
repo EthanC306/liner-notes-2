@@ -11,6 +11,7 @@ and artist names from an upload) can't do more than steer the model's wording: t
 reach other profiles, and the page escapes the reply before showing it.
 """
 import json
+import logging
 from datetime import date, datetime, timedelta
 
 import anthropic
@@ -21,6 +22,8 @@ import local_claude
 import stats
 from db import Play, Profile
 from validation import clean_text
+
+log = logging.getLogger("linernotes.chat")
 
 MAX_TURNS = 8  # tool rounds per question; plenty for "find the song, then count it"
 MAX_PLAY_LIST = 200
@@ -215,8 +218,8 @@ def _system(s, pid):
 def run(s, pid, history: list[dict]) -> dict:
     """history: [{role: user|assistant, content: str}, ...] ending with the user's new question."""
     if not llm.enabled():
-        return {"reply": "Chat needs Claude. Set ANTHROPIC_API_KEY, or CLAUDE_LOCAL=1 to use your Claude Code login.",
-                "actions": []}
+        log.info("Chat unavailable: configure ANTHROPIC_API_KEY or enable CLAUDE_LOCAL for local development.")
+        return {"reply": "Chat isn't available right now.", "actions": []}
     messages = [{"role": m["role"], "content": str(m["content"])} for m in history[-HISTORY_MESSAGES:]
                 if m.get("role") in ("user", "assistant") and str(m.get("content", "")).strip()]
     while messages and messages[0]["role"] != "user":

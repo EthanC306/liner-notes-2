@@ -52,6 +52,7 @@ import security
 import sessions
 import spotify
 import stats
+import swipe
 from config import DEMO_FRIEND, DEMO_LISTENER, FRONTEND, ROOT, settings
 from db import (Account, AuthSession, LocalTag, Mixtape, Play, PlaylistTrack, Profile, RecentPlay, SessionLocal,
                 SpotifyLogin, SpotifySnapshot, Swipe, delete_profile, engine, init_db, lock_profile, utcnow)
@@ -98,6 +99,7 @@ app.add_middleware(TrustedHostMiddleware, allowed_hosts=list(settings.allowed_ho
 app.add_middleware(middleware.RequestContextMiddleware)
 app.include_router(auth.router)
 app.include_router(spotify.router)
+app.include_router(swipe.router)
 
 
 @app.exception_handler(security.HashingBusy)

@@ -17,7 +17,7 @@ import main
 import spotify
 from config import settings
 from conftest import PASSWORD, unique_email
-from db import PROFILE_TABLES, Account, AuthSession, Base, Profile, SessionLocal, Swipe
+from db import PROFILE_TABLES, Account, AuthSession, Base, Profile, SessionLocal
 from helpers import EXTENDED_NAME, extended_rows, upload_files
 
 # Where each table holding a profile's rows appears in the export.
@@ -65,6 +65,7 @@ def full_profile(client, user, monkeypatch, new_client):
         {"track": "Song 1", "artist": "Artist", "uri": "spotify:track:" + "A" * 21 + "1", "era": "2024",
          "note": "n"}]}).json()["slug"]
     assert client.post("/api/local", json={"artist": "Artist", "city": "Athens"}).status_code == 200
+    assert client.post("/api/swipe", json={"track": "Song 9", "artist": "Someone New", "direction": "like"}).json()["saved"]
     url = client.post("/api/spotify/start").json()["url"]
     assert client.get(url, follow_redirects=False).headers["location"] == "/home?spotify=connected"
     client.post("/api/spotify/start")  # started again and abandoned: a pending login stays behind
@@ -73,9 +74,6 @@ def full_profile(client, user, monkeypatch, new_client):
     assert new_client().post("/api/auth/forgot", json={"email": user["email"]}).status_code == 200
     with SessionLocal() as s:
         profile_id = s.scalar(select(Account.profile_id).where(Account.email == user["email"]))
-        s.add(Swipe(profile_id=profile_id, track="Song 9", artist="Someone New", track_key="someone new\tsong 9",
-                    direction="like"))
-        s.commit()
     counts = rows_for(profile_id)
     assert all(counts.values()), counts  # the fixture really did fill every table
     return {"id": profile_id, "slug": slug, "phone": phone, **user}

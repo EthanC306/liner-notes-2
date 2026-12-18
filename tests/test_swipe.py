@@ -6,13 +6,14 @@ similar artists Last.fm "knows" (the candidates), and their top tracks. Nothing 
 from __future__ import annotations
 
 import uuid
+from datetime import datetime
 
 import pytest
 from sqlalchemy import select
 
 import recommend
 import taste
-from db import Account, ArtistInfo, ArtistTopTracks, SessionLocal, Swipe, upsert
+from db import Account, ArtistInfo, ArtistTopTracks, RecentPlay, SessionLocal, Swipe, upsert
 from helpers import basic_rows, upload_files
 
 
@@ -142,3 +143,113 @@ def test_passed_songs_are_never_recommended_again(world):
         items = recommend.recommend(s, world.pid, use_ai=False)["items"]
     tracks = next(c["tracks"] for c in items if c["artist"] == a)
     assert first in tracks and second not in tracks
+
+
+# ---------- the swipe stack and API ----------
+def deal(client, n: int = 20) -> list[dict]:
+    r = client.get("/api/swipe/next", params={"n": n})
+    assert r.status_code == 200, r.text
+    return r.json()["cards"]
+
+
+def send(client, card: dict, direction: str):
+    return client.post("/api/swipe", json={"track": card["track"], "artist": card["artist"], "direction": direction})
+
+
+def keys(cards: list[dict]) -> set[str]:
+    return {taste.track_key(c["artist"], c["track"]) for c in cards}
+
+
+def test_cards_come_from_the_recommendations_one_artist_at_a_time(client, world):
+    cards = deal(client, 6)
+    assert [c["artist"] for c in cards] == [*world.cands, *world.cands[:2]]  # round-robin, best artist first
+    assert [c["track"] for c in cards[:4]] == [world.tracks(a)[0] for a in world.cands]
+    assert cards[0]["because"] == [world.seed] and cards[0]["genre"] == world.genre and cards[2]["genre"] is None
+    assert cards[0]["image"] is None and cards[0]["track_id"] is None  # until Spotify track search is wired in
+
+
+def test_swipes_are_saved(client, world):
+    card = deal(client, 1)[0]
+    r = client.post("/api/swipe", json={"track": card["track"], "artist": card["artist"], "album": "An Album",
+                                        "direction": "like", "genre": "made up by the page"})
+    assert r.status_code == 200 and r.json() == {"saved": True}
+    with SessionLocal() as s:
+        rows = s.scalars(select(Swipe).where(Swipe.profile_id == world.pid)).all()
+    assert len(rows) == 1
+    row = rows[0]
+    assert (row.track, row.artist, row.album, row.direction) == (card["track"], card["artist"], "An Album", "like")
+    assert row.genre == world.genre  # from the shared cache, never from the request
+    assert row.track_key == taste.track_key(card["artist"], card["track"]) and row.swiped_at is not None
+    assert send(client, deal(client, 1)[0], "pass").json() == {"saved": True}
+    with SessionLocal() as s:
+        assert sorted(s.scalars(select(Swipe.direction).where(Swipe.profile_id == world.pid))) == ["like", "pass"]
+
+
+def test_a_song_is_saved_once(client, world):
+    card = deal(client, 1)[0]
+    assert send(client, card, "like").json() == {"saved": True}
+    assert send(client, card, "pass").json() == {"saved": False}  # a second tab, a double click
+    with SessionLocal() as s:
+        assert s.scalars(select(Swipe.direction).where(Swipe.profile_id == world.pid)).all() == ["like"]
+
+
+def test_swiped_songs_never_come_back(client, world):
+    swiped: set[str] = set()
+    for i in range(len(world.cands) * 4):  # every song in this world, liked and passed in turn
+        cards = deal(client)
+        assert cards and not keys(cards) & swiped
+        assert send(client, cards[0], "like" if i % 2 else "pass").status_code == 200
+        swiped |= keys(cards[:1])
+    r = client.get("/api/swipe/next").json()
+    assert r == {"cards": [], "reason": "done"}
+
+
+def test_songs_from_listening_history_never_show_up(client, world):
+    a, b = world.cands[:2]
+    with SessionLocal() as s:  # heard on Spotify lately (a different spelling, even)
+        s.add(RecentPlay(profile_id=world.pid, played_at=datetime(2024, 3, 1, 9), track=world.tracks(a)[0].upper(),
+                         artist=a.lower()))
+        s.commit()
+    rows = [{"endTime": "2024-02-01 10:00", "artistName": b, "trackName": world.tracks(b)[1], "msPlayed": 200_000}]
+    assert client.post("/api/upload", files=upload_files(rows)).status_code == 200  # in the uploaded history
+    cards = deal(client)
+    assert taste.track_key(a, world.tracks(a)[0]) not in keys(cards)
+    assert taste.track_key(a, world.tracks(a)[1]) in keys(cards)
+    assert b not in {c["artist"] for c in cards}  # an artist you play isn't a recommendation at all
+
+
+def test_swipes_reorder_the_stack(client, world):
+    d = world.cands[3]
+    send(client, next(c for c in deal(client) if c["artist"] == d), "like")
+    assert deal(client, 1)[0]["artist"] == d
+
+
+def test_empty_stack_says_why(client, user):
+    assert client.get("/api/swipe/next").json() == {"cards": [], "reason": "no_history"}
+    rows = [{"endTime": "2024-02-01 10:00", "artistName": f"Unknown {uuid.uuid4().hex}", "trackName": "x",
+             "msPlayed": 200_000}]
+    client.post("/api/upload", files=upload_files(rows))
+    assert client.get("/api/swipe/next").json() == {"cards": [], "reason": "no_data"}  # no similar-artist data
+
+
+def test_the_demo_can_look_but_not_save(client, demo):
+    assert client.get("/api/swipe/next").status_code == 200
+    r = client.post("/api/swipe", json={"track": "Song", "artist": "Someone", "direction": "like"})
+    assert r.status_code == 403
+
+
+@pytest.mark.parametrize("body", [
+    {"track": "Song", "artist": "A", "direction": "maybe"},
+    {"track": "", "artist": "A", "direction": "like"},
+    {"track": "Song", "artist": "A", "direction": "like", "track_id": "not/an id"},
+    {"track": "Song", "direction": "like"},
+])
+def test_bad_swipes_are_refused(client, user, body):
+    assert client.post("/api/swipe", json=body).status_code == 422
+
+
+def test_swipes_are_capped(client, world, monkeypatch):
+    import swipe
+    monkeypatch.setattr(swipe, "MAX_SWIPES", 2)
+    cards = deal(client, 3)
+    assert [send(client, c, "pass").status_code for c in cards] == [200, 200, 409]

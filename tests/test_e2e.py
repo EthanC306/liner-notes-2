@@ -237,6 +237,43 @@ def test_stats_can_return_to_main_page_with_song_of_the_day(tab, viewport):
     playwright_api.expect(t.page.locator("#landing")).to_be_visible()
 
 
+def test_upload_shows_transfer_progress_and_timeout(tab):
+    t = tab()
+    # Drive the landing page with deterministic browser upload events rather than slow network throttling.
+    t.page.add_init_script("""
+        const NativeXHR = window.XMLHttpRequest;
+        window.XMLHttpRequest = class extends NativeXHR {
+            open(method, url) { this.isUpload = url === "/api/upload"; super.open(method, url); }
+            send(body) {
+                if (!this.isUpload) return super.send(body);
+                window.uploadRequest = { timeout: this.timeout, multipart: body instanceof FormData };
+                this.upload.dispatchEvent(new ProgressEvent("progress", {lengthComputable: true, loaded: 42, total: 100}));
+                window.finishTransfer = () => this.upload.dispatchEvent(new ProgressEvent("load"));
+                window.timeoutTransfer = () => this.dispatchEvent(new ProgressEvent("timeout"));
+            }
+        };
+    """)
+    t.goto("/")
+    t.page.clock.install()
+    files = t.page.locator("#guest-files")
+    example = {"name": "sample.json", "mimeType": "application/json", "buffer": b"[]"}
+    files.set_input_files(example)
+    notice = t.page.locator("#toast")
+    playwright_api.expect(notice).to_have_text("Uploading 42%…")
+    assert t.page.evaluate("window.uploadRequest") == {"timeout": 300_000, "multipart": True}
+    t.page.clock.fast_forward(4000)
+    playwright_api.expect(notice).to_be_visible()
+    files.set_input_files(example)
+    playwright_api.expect(notice).to_have_text("An upload is already in progress.")
+    t.page.evaluate("window.finishTransfer()")
+    playwright_api.expect(notice).to_have_text("Reading your history…")
+    t.page.evaluate("window.timeoutTransfer()")
+    playwright_api.expect(notice).to_contain_text("Check your history before trying again.")
+    files.set_input_files(example)
+    playwright_api.expect(notice).to_have_text("Uploading 42%…")
+    t.page.evaluate("window.timeoutTransfer()")
+
+
 def test_dropping_more_files_after_the_history_is_in_uploads_them(tab):
     """Once extended history is in, the drop box shows as done. Dropping files on it anyway used to be ignored
     without a word (issue 16): now they upload and merge, and plays already stored are skipped."""

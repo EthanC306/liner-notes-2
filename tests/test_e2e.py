@@ -131,6 +131,17 @@ def upload_sample(t: Watched):
     t.page.wait_for_load_state("networkidle")
 
 
+def rendered(t: Watched, path: str):
+    """The page's view finished loading and drew its content, not the error box a view that throws leaves behind.
+
+    A view's errors are caught and shown as text (never a script error), so without this a broken page passes."""
+    t.page.wait_for_function("() => !document.querySelector('#view .skel-wrap')", timeout=10_000)
+    view = t.page.locator("#view")
+    error = view.locator(".view-error")
+    assert error.count() == 0, f"{path} shows an error: {error.first.inner_text()}"
+    assert view.inner_text().strip(), f"{path} rendered nothing"
+
+
 def logged_in(t: Watched) -> bool:
     return t.page.evaluate("fetch('/api/me', {headers: {'X-Requested-With': 'LinerNotes'}}).then(r => r.status)") == 200
 
@@ -165,7 +176,17 @@ def test_sign_up_upload_and_open_every_page(tab):
     for path in PAGES:
         t.goto(path)
         assert t.page.locator("#app").is_visible(), path
-        assert t.page.locator("#view").inner_text().strip(), f"{path} rendered nothing"
+        rendered(t, path)
+    # The From / To filters reach the stats the page asks for.
+    t.goto("/stats/top")
+    rendered(t, "/stats/top")
+    year = t.page.locator("#f-start option").last.inner_text()  # the latest year in the upload
+    with t.page.expect_request(lambda r: "/api/stats/top?" in r.url and f"start={year}" in r.url, timeout=10_000):
+        t.page.select_option("#f-start", year)
+    t.page.wait_for_load_state("networkidle")
+    rendered(t, "/stats/top filtered")
+    assert t.page.locator("#view tbody tr").count(), "filtered Top has no rows"
+    assert f"From: {year}" in t.page.locator("#filter-chips").inner_text()
     # Client-side navigation too: the sidebar and the tabs, without reloads.
     t.goto("/home")
     t.page.click("#side-nav a[data-sec=stats]")

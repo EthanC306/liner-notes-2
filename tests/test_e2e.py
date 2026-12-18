@@ -342,6 +342,30 @@ def test_names_are_shown_as_text_never_run(tab):
     assert t.page.locator("#view img[src=x], #view script").count() == 0
 
 
+def test_chat_has_one_launcher_and_restores_focus(tab):
+    t = tab()
+    sign_up(t, email())
+    upload_sample(t)
+
+    t.page.wait_for_selector("#chat-fab")
+    launcher = t.page.get_by_role("button", name="Ask your data", exact=True)
+    assert launcher.count() == 1
+    assert launcher.get_attribute("id") == "chat-fab"
+    assert launcher.get_attribute("aria-expanded") == "false"
+    launcher.click()
+
+    panel = t.page.locator("#chat")
+    chat_input = t.page.locator("#chat-input")
+    assert panel.is_visible()
+    assert t.page.evaluate("() => document.activeElement.id") == "chat-input"
+    assert t.page.locator("#chat-fab").get_attribute("aria-expanded") == "true"
+
+    chat_input.press("Escape")
+    assert panel.is_hidden()
+    assert launcher.get_attribute("aria-expanded") == "false"
+    assert t.page.evaluate("() => document.activeElement.id") == "chat-fab"
+
+
 def test_chat_answers_are_rendered_safely(tab):
     t = tab()
     sign_up(t, email())

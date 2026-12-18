@@ -1608,7 +1608,6 @@ function initChat() {
   const open = () => { panel.hidden = false; fab.setAttribute("aria-expanded", "true"); input.focus(); };
   const close = () => { panel.hidden = true; fab.setAttribute("aria-expanded", "false"); fab.focus(); };
   fab.addEventListener("click", open);
-  $("#chat-open-side").addEventListener("click", open);
   $("#chat-close").addEventListener("click", close);
   panel.addEventListener("keydown", (e) => { if (e.key === "Escape") close(); });
   const hello = log.innerHTML;

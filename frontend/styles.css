@@ -417,9 +417,6 @@ td.rank { font-family: var(--mono); color: var(--ink-2); width: 2.5rem; }
 .ai-pending { display: inline-flex; align-items: center; gap: 6px; }
 
 /* ---------- Chat with your data ---------- */
-.side-chat { margin: 16px 0 0; background: none; border: 1px solid var(--rule); color: var(--ink); border-radius: 3px;
-  padding: 8px 10px; font: inherit; font-family: var(--mono); font-size: .85rem; cursor: pointer; text-align: left; }
-.side-chat:hover { border-color: var(--accent); }
 .chat-fab { position: fixed; right: 20px; bottom: 20px; z-index: 40; background: var(--accent); color: var(--accent-ink);
   border: 0; border-radius: 999px; padding: 12px 18px; font-family: var(--mono); font-size: .9rem; cursor: pointer;
   box-shadow: 0 6px 20px rgb(0 0 0 / .3); }

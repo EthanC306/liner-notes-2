@@ -69,6 +69,30 @@ async function fetchApi(path, { probe = false, headers = {}, ...init } = {}) {
   return (res.headers.get("content-type") || "").includes("json") ? res.json() : res.text();
 }
 
+// The From / To / Genre filters as a query string, for the pages whose numbers follow them.
+function filterQuery() {
+  const p = new URLSearchParams();
+  for (const [id, name] of [["f-start", "start"], ["f-end", "end"], ["f-genre", "genre"]]) {
+    const v = $("#" + id).value; if (v) p.set(name, v);
+  }
+  return p.toString();
+}
+const stat = (name, extra = "") => api(`/api/stats/${name}?${filterQuery()}${extra}`);
+
+// ---------- Charts ----------
+function css(name) { return getComputedStyle(document.documentElement).getPropertyValue(name).trim(); }
+const palette = () => ["--c1", "--c2", "--c3", "--c4", "--c5", "--c6"].map(css);
+
+// Every chart goes through here, so it picks up the theme and is destroyed when the page changes.
+function chart(canvas, config) {
+  Chart.defaults.font.family = "JetBrains Mono, monospace";
+  Chart.defaults.color = css("--ink-2");
+  Chart.defaults.borderColor = css("--rule");
+  const c = new Chart(canvas, config);
+  charts.push(c);
+  return c;
+}
+
 // Follow a redirect the server handed us, but only to this site or an https page (Spotify's login).
 function leaveTo(url) {
   const u = new URL(url, location.href);
@@ -551,7 +575,8 @@ function renderRoute({ sec, page }) {
   box.innerHTML = skeleton();
   $("#view").replaceChildren(box);
   const view = isLocked(page.id) ? (v) => lockedView(v, page) : (quickMode && QUICK_VIEWS[page.id]) || VIEWS[page.id];
-  view(box).catch((e) => { if (seq === renderSeq) box.innerHTML = `<div class="empty">${esc(e.message)}</div>`; });
+  // A view that throws shows its message in place of the page, marked so the browser tests can tell it from an empty state.
+  view(box).catch((e) => { if (seq === renderSeq) box.innerHTML = `<div class="empty view-error" role="alert">${esc(e.message)}</div>`; });
 }
 const rerender = () => { const r = parseRoute(location.pathname); if (r) renderRoute(r); };
 

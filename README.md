@@ -400,7 +400,9 @@ One-time setup:
    * **Keep the database.** A Render service's own filesystem is wiped on every deploy, restart and (on the free
      plan) spin-down, and the image's default database is a SQLite file on it. So either set `DATABASE_URL` to a
      Render Postgres database's Internal URL (a `postgres://` URL works as is), or, on a paid instance, add a
-     Disk mounted at `/data`. Without one of these, every account and upload disappears on the next deploy.
+     Disk mounted at `/data` and set `EPHEMERAL_DISK=0`. Without one of these, every account and upload
+     disappears on the next deploy. On Render with a SQLite database and no `EPHEMERAL_DISK=0`, the app logs an
+     `ERROR` at startup and `/readyz` adds a `warning`, so the post-deploy smoke test fails.
 2. **GitHub → the repo → Settings → Secrets and variables → Actions:**
    * Secret `RENDER_DEPLOY_HOOK_URL`: the deploy hook URL.
    * Variable `RENDER_URL`: the same `https://` address as `PUBLIC_URL`, with no `/` at the end.
@@ -416,6 +418,7 @@ The ones you're most likely to set (the full list is in [`.env.example`](.env.ex
 | `APP_ENV` | `development` (`production` in the image) | Production: HTTPS-only cookies, HSTS, strict checks |
 | `PUBLIC_URL` | none | The site's address; required in production. Reset-email links are built from it |
 | `DATABASE_URL` | SQLite file in `backend/` | e.g. `postgresql+psycopg://liner:<password>@db:5432/linernotes` (`docker compose --profile postgres up` starts one; set `POSTGRES_PASSWORD` in `.env`) |
+| `EPHEMERAL_DISK` | on when Render's `RENDER` is set | Production on SQLite on a disk that is wiped on deploy: logs an `ERROR` at startup and adds a `warning` to `/readyz`. `0` if the SQLite file is on a persistent disk (a Render Disk at `/data`) |
 | `LASTFM_API_KEY` | none | Genres, similar artists, top tracks ([get a free key](https://www.last.fm/api/account/create)) |
 | `ANTHROPIC_API_KEY` | none | Claude: the "Ask your data" chat (Haiku 5.5) and AI notes for Discover, Mixtape and the summary (Sonnet 5.5). Without it those fall back to plain text and the chat is off. |
 | `SPOTIFY_CLIENT_ID` / `SPOTIFY_CLIENT_SECRET` | none | Quick setup ("Connect Spotify"). From the [Spotify developer dashboard](https://developer.spotify.com/dashboard). Development Mode allows 5 users, each added in the dashboard, and the app owner needs Premium |

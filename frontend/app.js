@@ -445,6 +445,7 @@ const SECTIONS = [
     { id: "cleanup", label: "Clean up" },
   ] },
   { id: "guess", label: "Guess", pages: [{ id: "artists", label: "Top artists" }] },
+  { id: "swipe", label: "Swipe", pages: [{ id: "songs", label: "Songs" }] },
   { id: "explore", label: "Explore", pages: [
     { id: "discover", label: "Discover" },
     { id: "mixtape", label: "Mixtape" },
@@ -1008,6 +1009,156 @@ const VIEWS = {
     const smart = await api(`/api/recommendations?${qs}&ai=true`).catch(() => null);
     if (!out.isConnected) return;  // you moved on (new picks, another page) while the AI was thinking
     draw(smart?.ai ? smart : plain, false);
+  },
+
+  async songs(v) {
+    // Swipe: one recommended song at a time. Drag the card, press ← / →, or use the buttons. A like raises that
+    // artist and genre in your recommendations; passes lower them, gently (the weights are in backend/taste.py).
+    // The server never deals a song you've swiped or already listen to. The demo is read-only, so swipes made there
+    // stay on this page (st.local) instead of being saved.
+    const st = VIEWS.songs;
+    if (st.gen !== sessionGen) { st.gen = sessionGen; st.local = new Set(); }
+    const key = (c) => `${c.artist}\t${c.track}`.toLowerCase();
+    const head = `<p class="kicker">Swipe</p><h2>Like it or pass</h2>`;
+    const demoNote = me.is_demo ? `<p class="muted">This is the shared demo, so your swipes stay on this page. Sign up to save them and tune your recommendations.</p>` : "";
+    v.innerHTML = `${head}${spinner("Dealing your songs…")}`;
+
+    const deck = [], dealt = new Set(), tally = { like: 0, pass: 0 };
+    let reason = null, filling = null, saving = Promise.resolve(), busy = false;
+    let refocus = null;  // the button you pressed, focused again on the next card so keyboard users keep their place
+
+    // Top the deck up from the server. It only deals songs not swiped yet, so first wait for the saves in flight;
+    // cards still in hand come back too, and `dealt` drops them.
+    const refill = () => (filling ||= (async () => {
+      await saving;
+      const r = await api("/api/swipe/next?n=10");
+      for (const c of r.cards) {
+        if (!dealt.has(key(c)) && !st.local.has(key(c))) { dealt.add(key(c)); deck.push(c); }
+      }
+      reason = r.cards.length ? "done" : r.reason;  // nothing new among the cards dealt: the demo ran out
+    })().finally(() => { filling = null; }));
+
+    const EMPTY = {
+      no_history: `<h3>Nothing to deal yet</h3><p>Swipe picks songs from artists similar to the ones you play.
+        <a href="/social/you" data-link>Upload your Spotify history</a> and your first cards will be waiting.</p>`,
+      no_data: `<h3>Still listening around</h3><p>Similar-artist data for your library is still being looked up.
+        Check back in a few minutes.</p>`,
+      done: `<h3>That's the whole stack, for now</h3><p>You've been through every song we can find from artists
+        like yours. Your likes already re-ranked <a href="/explore/discover" data-link>Discover</a>. Have a look, or
+        come back once you've listened a little more.</p>`,
+    };
+
+    const art = (c) => c.image
+      ? `<img class="swipe-img" src="${esc(c.image)}" alt="" referrerpolicy="no-referrer" draggable="false">`
+      : avatar(c.artist, "xl");
+
+    function draw() {
+      if (!v.isConnected) return;
+      const c = deck[0];
+      const score = tally.like || tally.pass ? `<p class="muted swipe-tally">${fmt(tally.like)} liked · ${fmt(tally.pass)} passed</p>` : "";
+      if (!c) {
+        v.innerHTML = filling ? `${head}${spinner("Dealing more songs…")}`
+          : `${head}<div class="empty swipe-empty">${EMPTY[reason] || EMPTY.done}</div>${score}`;
+        return;
+      }
+      const because = c.because?.length ? `Because you play ${c.because.join(" and ")}` : "A new artist for you";
+      const listen = `https://open.spotify.com/search/${encodeURIComponent(`${c.artist} ${c.track}`)}`;
+      v.innerHTML = `${head}${demoNote}
+        <div class="swipe">
+          <div class="swipe-stage">
+            ${deck[1] ? '<div class="swipe-card swipe-under" aria-hidden="true"></div>' : ""}
+            <article class="swipe-card" id="swipe-card" aria-roledescription="song card"
+              aria-label="${esc(`${c.track} by ${c.artist}`)}">
+              <span class="swipe-stamp like" aria-hidden="true">Like</span>
+              <span class="swipe-stamp pass" aria-hidden="true">Pass</span>
+              <div class="swipe-art">${art(c)}</div>
+              <p class="kicker">${esc(because)}</p>
+              <h3 class="swipe-track">${esc(c.track)}</h3>
+              <p class="swipe-artist">${esc(c.artist)}${c.album ? ` · ${esc(c.album)}` : ""}</p>
+              ${c.genre ? `<span class="badge">${esc(c.genre)}</span>` : ""}
+            </article>
+          </div>
+          <div class="swipe-actions">
+            <button class="btn swipe-pass" type="button" data-dir="pass" aria-keyshortcuts="ArrowLeft">← Pass</button>
+            <button class="btn primary" type="button" data-dir="like" aria-keyshortcuts="ArrowRight">Like →</button>
+          </div>
+          <p class="muted swipe-hint">Drag the card, press ← or →, or use the buttons.
+            <a href="${listen}" target="_blank" rel="noopener noreferrer">Listen on Spotify ↗</a></p>
+          ${score}
+        </div>`;
+      v.querySelectorAll("[data-dir]").forEach((b) => b.addEventListener("click", () => {
+        refocus = b.dataset.dir; decide(b.dataset.dir);
+      }));
+      if (refocus) $(`[data-dir="${refocus}"]`, v)?.focus();
+      refocus = null;
+      fillAvatars(v);
+      drag($("#swipe-card", v));
+    }
+
+    function decide(dir) {
+      const c = deck[0];
+      if (busy || !c) return;
+      busy = true;
+      deck.shift();
+      tally[dir]++;
+      if (me.is_demo) st.local.add(key(c));
+      else {
+        const body = { track: c.track, artist: c.artist, album: c.album, direction: dir,
+                       track_id: c.track_id, artist_id: c.artist_id, album_id: c.album_id };
+        saving = saving.then(() => api("/api/swipe", { method: "POST", headers: { "Content-Type": "application/json" },
+                                                         body: JSON.stringify(body) }).catch((e) => toast(e.message)));
+      }
+      if (deck.length <= 2) refill().then(() => { if (!busy && !deck.length) draw(); }).catch((e) => toast(e.message));
+      const card = $("#swipe-card", v);
+      const done = () => { busy = false; draw(); };
+      if (!card || matchMedia("(prefers-reduced-motion: reduce)").matches) { done(); return; }
+      card.classList.add(`out-${dir}`);
+      setTimeout(done, 200);
+    }
+
+    // Drag the card sideways; let go past the threshold to decide. Vertical drags still scroll the page.
+    function drag(card) {
+      if (!card) return;
+      const THRESHOLD = 100;
+      let startX = null, dx = 0;
+      card.addEventListener("dragstart", (e) => e.preventDefault());  // the browser's own image drag would cancel ours
+      const set = (x) => {
+        card.style.transform = x ? `translateX(${x}px) rotate(${x / 18}deg)` : "";
+        card.style.setProperty("--like", Math.max(0, Math.min(1, x / THRESHOLD)));
+        card.style.setProperty("--pass", Math.max(0, Math.min(1, -x / THRESHOLD)));
+      };
+      card.addEventListener("pointerdown", (e) => {
+        if (e.button !== 0 || busy) return;
+        startX = e.clientX; dx = 0;
+        card.setPointerCapture(e.pointerId);
+        card.classList.add("dragging");
+      });
+      card.addEventListener("pointermove", (e) => { if (startX !== null) { dx = e.clientX - startX; set(dx); } });
+      const release = () => {
+        if (startX === null) return;
+        startX = null;
+        card.classList.remove("dragging");
+        if (Math.abs(dx) >= THRESHOLD) decide(dx > 0 ? "like" : "pass");
+        else set(0);
+      };
+      card.addEventListener("pointerup", release);
+      card.addEventListener("pointercancel", release);
+    }
+
+    // ← and → anywhere on the page, unless you're typing (the chat box) or a dialog is open. The listener removes
+    // itself once you've left this page.
+    if (st.onKey) document.removeEventListener("keydown", st.onKey);
+    st.onKey = (e) => {
+      if (!v.isConnected) { document.removeEventListener("keydown", st.onKey); return; }
+      if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || e.repeat) return;
+      if (e.target.closest?.("input, textarea, select, [contenteditable], dialog")) return;
+      if (e.key === "ArrowRight") { e.preventDefault(); decide("like"); }
+      else if (e.key === "ArrowLeft") { e.preventDefault(); decide("pass"); }
+    };
+    document.addEventListener("keydown", st.onKey);
+
+    await refill();
+    draw();
   },
 
   async artists(v) {

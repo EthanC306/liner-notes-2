@@ -58,7 +58,7 @@ STATIC_HEADERS = (
 )
 
 # Pages drawn by app.js; their HTML/CSS/JS should be revalidated (cheap 304s) so edits show without a hard refresh.
-APP_SECTIONS = {"home", "stats", "habits", "explore", "social"}
+APP_SECTIONS = {"home", "stats", "habits", "explore", "social", "swipe"}
 
 
 def _cache_control(path: str) -> bytes:

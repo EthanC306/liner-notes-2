@@ -235,3 +235,15 @@ def test_dev_setup_pins_python_312():
     assert (root / ".python-version").read_text().strip() == "3.12"
     makefile = (root / "Makefile").read_text()
     assert "python3.12" in makefile and "python3 -m venv" not in makefile
+
+
+def test_missing_tools_skip_locally_but_fail_in_ci(monkeypatch):
+    import pytest
+    from _pytest.outcomes import Failed, Skipped
+    from helpers import skip_or_fail
+    monkeypatch.delenv("CI", raising=False)
+    with pytest.raises(Skipped):
+        skip_or_fail("no chromium")
+    monkeypatch.setenv("CI", "true")
+    with pytest.raises(Failed):
+        skip_or_fail("no chromium")

@@ -131,3 +131,14 @@ def live_server(tmp: Path, env: dict[str, str], *, host: str = "127.0.0.1", work
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait(10)
+
+
+def skip_or_fail(reason: str) -> None:
+    """A missing optional tool skips the test on a laptop, but fails it in CI (GitHub sets CI), where a skip would
+    turn a broken install into a green job that ran nothing."""
+    import os
+
+    import pytest
+    if os.environ.get("CI"):
+        pytest.fail(f"{reason} (failing instead of skipping because CI is set)")
+    pytest.skip(reason)

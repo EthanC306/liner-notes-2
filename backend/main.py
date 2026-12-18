@@ -78,6 +78,8 @@ _upload_slots = threading.BoundedSemaphore(settings.max_concurrent_uploads)
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    if settings.database_warning:
+        log.error(settings.database_warning)
     init_db()  # apply pending migrations: nothing is served until the schema is current
     maintenance.start()
     try:
@@ -142,13 +144,16 @@ def healthz():
 
 @app.get("/readyz", include_in_schema=False)
 def readyz():
-    """Readiness: the database answers."""
+    """Readiness: the database answers. A database that will be wiped on the next deploy (settings.database_warning)
+    still answers, so the site stays up, but the response says so, and the post-deploy smoke test then fails."""
     try:
         with engine.connect() as conn:
             conn.execute(text("SELECT 1"))
     except SQLAlchemyError:
         log.exception("Readiness check failed: the database didn't answer")
         return JSONResponse({"status": "unavailable"}, status_code=503)
+    if settings.database_warning:
+        return {"status": "ready", "warning": settings.database_warning}
     return {"status": "ready"}
 
 

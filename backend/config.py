@@ -52,6 +52,20 @@ def _database_url(url: str) -> str:
     return url
 
 
+def _database_warning(env: str, url: str) -> str | None:
+    """Production on a SQLite file on a disk that is wiped on every deploy loses every account and upload, quietly
+    (how accounts kept vanishing on Render: no DATABASE_URL, so the image's SQLite default was used). Render sets
+    RENDER on its services, and its filesystem is ephemeral, so that counts as an ephemeral disk; EPHEMERAL_DISK=1
+    says the same anywhere else, and EPHEMERAL_DISK=0 is the opt-out for a real Render Disk mounted at /data.
+    This warns rather than refusing to start: a refusal would take a running site down on a config slip."""
+    ephemeral = _bool("EPHEMERAL_DISK", _raw("RENDER") is not None)
+    if env != "production" or not ephemeral or not url.startswith("sqlite"):
+        return None
+    return ("DATABASE_URL is SQLite on an ephemeral disk: every account and upload will be lost on the next "
+            "deploy or restart. Set DATABASE_URL to a Postgres database, or, if the database is on a persistent "
+            "disk, set EPHEMERAL_DISK=0.")
+
+
 def _bool(name: str, default: bool) -> bool:
     value = _raw(name)
     if value is None:
@@ -151,6 +165,9 @@ class Settings:
 
     hsts_max_age: int  # sent only on HTTPS responses
     sqlite_backup_before_migrate: bool
+    # Why the database is likely to vanish (production on SQLite on a disk that is wiped), or None. Logged as an
+    # ERROR at startup and shown by /readyz; see _database_warning.
+    database_warning: str | None
 
     @property
     def spotify_configured(self) -> bool:
@@ -238,9 +255,10 @@ def load_settings() -> Settings:
                           "Set ANTHROPIC_API_KEY instead.")
 
     default_db = f"sqlite:///{BACKEND / 'linernotes.db'}"
+    database_url = _database_url(_str("DATABASE_URL", default_db))
     return Settings(
         env=env,
-        database_url=_database_url(_str("DATABASE_URL", default_db)),
+        database_url=database_url,
         public_url=public_url,
         allowed_hosts=allowed,
         session_idle_days=_int("SESSION_IDLE_DAYS", 30, lo=1, hi=365),
@@ -280,6 +298,7 @@ def load_settings() -> Settings:
         guest_retention_enabled=_bool("GUEST_RETENTION_ENABLED", True),
         hsts_max_age=_int("HSTS_MAX_AGE", 63_072_000, lo=0, hi=63_072_000),  # two years, the preload minimum
         sqlite_backup_before_migrate=_bool("SQLITE_BACKUP_BEFORE_MIGRATE", not test),
+        database_warning=_database_warning(env, database_url),
     )
 
 

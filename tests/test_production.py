@@ -10,6 +10,7 @@ outside tests would be loaded) and never touches the real database.
 """
 from __future__ import annotations
 
+import logging
 import re
 import time
 import uuid
@@ -18,7 +19,7 @@ from pathlib import Path
 import pytest
 
 import config
-from conftest import PASSWORD
+from conftest import PASSWORD, make_client
 from helpers import live_server
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -104,6 +105,38 @@ def test_hosted_postgres_urls_use_psycopg(production, monkeypatch, given, expect
     """Render and friends hand out postgres:// URLs; SQLAlchemy would read them as psycopg2, which isn't installed."""
     monkeypatch.setenv("DATABASE_URL", given)
     assert config.load_settings().database_url == expected
+
+
+# ---------- a database that would vanish on the next deploy (issue #26) ----------
+EPHEMERAL = "SQLite on an ephemeral disk"
+
+
+@pytest.mark.parametrize("env,warned", [
+    ({"RENDER": "true"}, True),  # Render, no DATABASE_URL: the default SQLite file
+    ({"RENDER": "true", "DATABASE_URL": "sqlite:////data/linernotes.db"}, True),  # the image's default
+    ({"EPHEMERAL_DISK": "1", "DATABASE_URL": "sqlite:////data/linernotes.db"}, True),  # any other wiped disk
+    ({"RENDER": "true", "DATABASE_URL": "postgres://u:p@db.example/ln"}, False),  # the live site today
+    ({"RENDER": "true", "EPHEMERAL_DISK": "0", "DATABASE_URL": "sqlite:////data/linernotes.db"}, False),  # a Disk
+    ({"DATABASE_URL": "sqlite:////data/linernotes.db"}, False),  # docker run on your own machine, CI's smoke run
+    ({"APP_ENV": "development", "RENDER": "true"}, False),
+])
+def test_sqlite_on_an_ephemeral_disk_is_flagged(production, env, warned):
+    for name, value in env.items():
+        production.setenv(name, value)
+    warning = config.load_settings().database_warning
+    assert (warning is not None and EPHEMERAL in warning and "EPHEMERAL_DISK=0" in warning) == warned, warning
+
+
+def test_sqlite_on_an_ephemeral_disk_logs_an_error_at_startup_and_shows_in_readyz(production, monkeypatch, caplog):
+    import main
+
+    production.setenv("RENDER", "true")
+    production.setenv("DATABASE_URL", "sqlite:////data/linernotes.db")
+    monkeypatch.setattr(main.settings, "database_warning", config.load_settings().database_warning)
+    with caplog.at_level(logging.ERROR, logger="linernotes"), make_client() as c:  # `with` runs the startup
+        body = c.get("/readyz").json()
+    assert body["status"] == "ready" and EPHEMERAL in body["warning"]
+    assert any(r.levelno == logging.ERROR and EPHEMERAL in r.getMessage() for r in caplog.records)
 
 
 def test_local_http_production_is_not_https_only(production):

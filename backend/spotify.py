@@ -766,9 +766,13 @@ def start(request: Request, response: Response, current: Auth | None = Depends(o
     Spotify."""
     redirect_uri = _redirect_uri(request)
     if not settings.spotify_configured or redirect_uri is None:
-        raise HTTPException(503, "Spotify isn't set up on this server (SPOTIFY_CLIENT_ID / SPOTIFY_CLIENT_SECRET).")
+        log.warning("Spotify Connect unavailable: check SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET, "
+                    "and set PUBLIC_URL to the site's HTTPS origin in production.")
+        raise HTTPException(503, "Spotify connection isn't available right now.")
     if not settings.spotify_fake and (problem := _redirect_problem(redirect_uri)):
-        raise HTTPException(503, f"Spotify connection isn't set up correctly. {problem}")
+        # _redirect_problem returns only fixed guidance, never the configured URL.
+        log.warning("Spotify Connect unavailable: %s", problem)
+        raise HTTPException(503, "Spotify connection isn't available right now.")
     profile_id = current.profile.id if current is not None and not current.profile.is_demo else None
     state, nonce = security.new_token(), security.new_token()
     verifier, challenge = security.pkce_pair()

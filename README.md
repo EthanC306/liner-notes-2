@@ -435,7 +435,10 @@ Without Last.fm, real uploads won't have genres, recommendations, or the genre h
 has its metadata seeded). Without `ANTHROPIC_API_KEY`, the summary uses a template, recommendations show
 similarity reasons instead of AI-written explanations, and the "Ask your data" chat is off.
 
-### Spotify: a plain error page after Connect
+### Spotify: troubleshooting Connect
+
+If Liner Notes says "Spotify connection isn't available right now," check the server logs for configuration
+guidance. The app does not show operator settings to listeners.
 
 If the address bar still says `accounts.spotify.com`, Spotify has not reached the app's callback. Check that
 `SPOTIFY_CLIENT_ID` is for the same Spotify Dashboard app as the redirect URI, and register the exact

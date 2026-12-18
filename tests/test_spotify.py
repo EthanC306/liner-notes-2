@@ -134,9 +134,11 @@ def count(model, *where) -> int:
 
 
 # ---------- configuration ----------
-def test_off_unless_configured(client):
+def test_off_unless_configured(client, caplog):
     assert client.get("/api/spotify/status").json() == {"configured": False, "fake": False}
-    assert client.post("/api/spotify/start").status_code == 503
+    r = client.post("/api/spotify/start")
+    assert (r.status_code, r.json()) == (503, {"detail": "Spotify connection isn't available right now."})
+    assert "SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET" in caplog.text
 
 
 def test_status_when_configured(client, fake):
@@ -161,14 +163,16 @@ def test_redirect_uri_is_never_taken_from_the_host_header_in_production(client, 
     ("http://localhost:8000/api/spotify/callback", "loopback IP"),
     ("https://linernotes.example.com:bad/api/spotify/callback", "valid callback URL"),
 ])
-def test_invalid_callback_config_is_reported_before_leaving_app(client, fake, monkeypatch, uri, guidance):
+def test_invalid_callback_config_is_reported_before_leaving_app(client, fake, monkeypatch, uri, guidance, caplog):
     monkeypatch.setattr(settings, "env", "production")
     monkeypatch.setattr(settings, "public_url", "https://linernotes.example.com")
     monkeypatch.setattr(settings, "spotify_redirect_uri", uri)
     pending_before = count(OAuthState)
     r = client.post("/api/spotify/start")
     assert r.status_code == 503
-    assert guidance in r.json()["detail"]
+    assert r.json() == {"detail": "Spotify connection isn't available right now."}
+    assert guidance in caplog.text
+    assert uri not in caplog.text
     assert uri not in r.text
     assert "set-cookie" not in r.headers
     assert count(OAuthState) == pending_before

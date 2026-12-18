@@ -17,6 +17,7 @@ from pathlib import Path
 
 import pytest
 
+import middleware
 import security
 import spotify
 from db import Profile
@@ -174,6 +175,30 @@ def test_every_page_in_the_navigation_has_a_view():
     assert len(pages) == 16
     assert pages == view_names(app, "VIEWS")
     assert view_names(app, "QUICK_VIEWS") <= quick  # quick versions only for pages that work without history
+
+
+def nav_sections() -> dict[str, list[str]]:
+    """Section id -> its page ids, from `const SECTIONS = [...]` in app.js."""
+    app = (FRONTEND / "app.js").read_text()
+    start = app.index("const SECTIONS = [")
+    block = app[start:app.index("\n];", start)]
+    sections = re.findall(r'^  \{ id: "(\w+)", label: "[^"]+", pages: \[(.*?)\] \},?$', block, re.M | re.S)
+    assert len(sections) == block.count("pages: ["), "a SECTIONS entry this parser doesn't understand"
+    return {sec: re.findall(r'\{ id: "(\w+)"', pages) for sec, pages in sections}
+
+
+def test_server_sections_match_the_navigation(client):
+    """The server serves index.html only for sections it knows, so a section missing there 404s on refresh (the
+    Guess section once did). app.js and middleware.APP_SECTIONS are two copies of one list: keep them equal."""
+    sections = nav_sections()
+    assert set(sections) == middleware.APP_SECTIONS
+    for sec, pages in sections.items():
+        assert pages, sec
+        for page in pages:
+            r = client.get(f"/{sec}/{page}")
+            assert r.status_code == 200, f"/{sec}/{page}"
+            assert r.headers["content-type"].startswith("text/html"), f"/{sec}/{page}"
+    assert client.get("/not-a-section/page").status_code == 404
 
 
 # ---------- JavaScript unit tests ----------

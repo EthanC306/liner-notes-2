@@ -214,7 +214,8 @@ async function upload(files, name) {
     if (r.new_profile) switchSession(await fetchApi("/api/me", { probe: true }).catch(() => null));
     else await dataChanged();
     const dupes = r.plays_parsed - r.plays_added;
-    toast(`Added ${fmt(r.plays_added)} new plays${dupes > 0 ? ` (${fmt(dupes)} were already in)` : ""} and ${fmt(r.playlist_tracks)} playlist tracks.`);
+    const skipped = (r.skipped_files || []).length ? ` Skipped ${r.skipped_files.length} file(s) that weren't history: ${r.skipped_files.slice(0, 3).join(", ")}.` : "";
+    toast(`Added ${fmt(r.plays_added)} new plays${dupes > 0 ? ` (${fmt(dupes)} were already in)` : ""} and ${fmt(r.playlist_tracks)} playlist tracks.${skipped}`);
     if (st) st.textContent = "";
     start();
     return true;

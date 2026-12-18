@@ -153,6 +153,35 @@ def test_redirect_uri_is_never_taken_from_the_host_header_in_production(client, 
     assert client.post("/api/spotify/start").status_code == 503
 
 
+@pytest.mark.parametrize("uri, guidance", [
+    ("https://old.example.com/api/spotify/callback", "HTTPS PUBLIC_URL"),
+    ("https://linernotes.example.com/wrong", "with no query or fragment"),
+    ("https://linernotes.example.com/api/spotify/callback?debug=1", "with no query or fragment"),
+    ("https://linernotes.example.com/api/spotify/callback#fragment", "with no query or fragment"),
+    ("http://localhost:8000/api/spotify/callback", "loopback IP"),
+    ("https://linernotes.example.com:bad/api/spotify/callback", "valid callback URL"),
+])
+def test_invalid_callback_config_is_reported_before_leaving_app(client, fake, monkeypatch, uri, guidance):
+    monkeypatch.setattr(settings, "env", "production")
+    monkeypatch.setattr(settings, "public_url", "https://linernotes.example.com")
+    monkeypatch.setattr(settings, "spotify_redirect_uri", uri)
+    pending_before = count(OAuthState)
+    r = client.post("/api/spotify/start")
+    assert r.status_code == 503
+    assert guidance in r.json()["detail"]
+    assert uri not in r.text
+    assert "set-cookie" not in r.headers
+    assert count(OAuthState) == pending_before
+
+
+def test_corrected_production_callback_starts_auth(client, fake, monkeypatch):
+    monkeypatch.setattr(settings, "env", "production")
+    monkeypatch.setattr(settings, "public_url", "https://linernotes.example.com")
+    monkeypatch.setattr(settings, "spotify_redirect_uri", "https://linernotes.example.com:443/api/spotify/callback")
+    q = authorize(client)
+    assert q["redirect_uri"] == settings.spotify_redirect_uri  # the registered URI remains byte-for-byte intact
+
+
 # ---------- the authorization request (RFC 6749 §4.1.1, RFC 7636 §4.3) ----------
 def test_authorize_url(client, fake):
     q = authorize(client)
@@ -197,6 +226,26 @@ def test_every_login_is_fresh(client, fake):
 def test_starting_logins_is_rate_limited(client, fake):
     codes = [client.post("/api/spotify/start").status_code for _ in range(11)]
     assert codes == [200] * 10 + [429]
+
+
+def test_rate_limited_callback_returns_to_app_without_consuming_login(client, fake, monkeypatch):
+    import main
+
+    for _ in range(10):
+        q = authorize(client)
+
+    def unexpected_auth():
+        pytest.fail("The limiter should stop the callback before loading authentication.")
+
+    monkeypatch.setitem(main.app.dependency_overrides, spotify.optional_auth, unexpected_auth)
+    r = client.get("/api/spotify/callback", params={"state": q["state"], "code": "the-code"}, follow_redirects=False)
+    assert (r.status_code, r.headers["location"]) == (303, failed("rate_limited"))
+    assert int(r.headers["retry-after"]) > 0
+    assert q["state"] not in r.headers["location"]
+    assert pending(q["state"]) is not None
+    assert fake.exchanges == []
+    page = client.get(r.headers["location"])
+    assert page.status_code == 200 and page.headers["content-type"].startswith("text/html")
 
 
 # ---------- the whole login ----------

@@ -694,6 +694,60 @@ def test_artist_search_picks_a_thumbnail_of_the_exact_artist(live, monkeypatch):
     assert spotify.search_artist_image("tok", "Band") == (True, None)  # a near miss would show the wrong person
 
 
+def _catalog(name="Song", artist="Band", track_id="T" * 22, artist_id="A" * 22, album_id="L" * 22, **extra):
+    """One /v1/search track result, as Spotify returns it."""
+    return {"name": name, "id": track_id, "artists": [{"name": "Guest", "id": "G" * 22}, {"name": artist, "id": artist_id}],
+            "album": {"name": "Album", "id": album_id, "images": [{"url": f"https://i.scdn.co/{w}", "width": w}
+                                                                  for w in (640, 300, 64)]}, **extra}
+
+
+def test_track_search_finds_the_exact_song_with_its_ids_and_cover(live, monkeypatch):
+    rec = Recorder(200, {"tracks": {"items": [_catalog(name="Song (Live)"), _catalog(artist="Band Tribute"),
+                                              _catalog(name="song", artist="band")]}})
+    monkeypatch.setattr(spotify.httpx, "get", rec)
+    assert spotify.search_track("tok", "Band", "Song") == (True, {
+        "track_id": "T" * 22, "track": "song", "artist_id": "A" * 22, "artist": "band", "album_id": "L" * 22,
+        "album": "Album", "image": "https://i.scdn.co/300"})
+    url, kwargs = rec.requests[0]
+    assert url == f"{spotify.API}/search" and kwargs["headers"] == {"Authorization": "Bearer tok"}
+    assert kwargs["params"] == {"q": 'track:"Song" artist:"Band"', "type": "track", "limit": 10}
+
+
+def test_track_search_tells_no_match_from_a_failed_request(live, monkeypatch):
+    monkeypatch.setattr(spotify.httpx, "get", Recorder(200, {"tracks": {"items": [_catalog(name="Song 2")]}}))
+    assert spotify.search_track("tok", "Band", "Song") == (True, None)
+    monkeypatch.setattr(spotify.httpx, "get", Recorder(429, {}))
+    assert spotify.search_track("tok", "Band", "Song") == (False, None)
+    assert spotify.search_track(None, "Band", "Song") == (False, None)  # no app token: nothing is asked
+
+
+@pytest.mark.parametrize("item", [
+    _catalog(track_id="short"), _catalog(album_id=None), _catalog(artist_id="../../x" + "A" * 15),
+    {**_catalog(), "album": "x"}, {**_catalog(), "artists": "Band"}, _catalog(name=None), None, "x",
+])
+def test_track_search_skips_malformed_results(live, monkeypatch, item):
+    monkeypatch.setattr(spotify.httpx, "get", Recorder(200, {"tracks": {"items": [item]}}))
+    assert spotify.search_track("tok", "Band", "Song") == (True, None)
+
+
+def test_track_search_drops_unsafe_covers_and_quotes(live, monkeypatch):
+    item = _catalog()
+    item["album"]["images"] = [{"url": "https://evil.example/a.jpg", "width": 300}]
+    rec = Recorder(200, {"tracks": {"items": [item]}})
+    monkeypatch.setattr(spotify.httpx, "get", rec)
+    assert spotify.search_track("tok", "Band", "Song")[1]["image"] is None
+    spotify.search_track("tok", 'Ba"nd', "Song")
+    assert rec.requests[-1][1]["params"]["q"] == 'track:"Song" artist:"Ba nd"'
+
+
+def test_fake_track_search_is_stable(monkeypatch):
+    monkeypatch.setattr(settings, "spotify_fake", True)
+    ok, a = spotify.search_track(None, "Band", "Song")
+    assert ok and a == spotify.search_track(None, "Band", "Song")[1]
+    assert a["album_id"] == spotify.search_track(None, "Band", "Other")[1]["album_id"]  # one album per artist
+    assert all(spotify._CATALOG_ID.fullmatch(a[k]) for k in ("track_id", "artist_id", "album_id"))
+
+
 def test_deezer_silhouettes_are_skipped(live, monkeypatch):
     blank = "https://e-cdns-images.dzcdn.net/images/artist//250x250-000000-80-0-0.jpg"
     monkeypatch.setattr(spotify.httpx, "get", Recorder(200, {"data": [{"name": "Band", "picture_medium": blank}]}))

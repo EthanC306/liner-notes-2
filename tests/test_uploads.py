@@ -285,3 +285,13 @@ def test_upload_endpoint_fuzz(client, blob, filename):
     ratelimit.limiter.reset()
     r = client.post("/api/upload", files=[("files", (filename or "f", blob, "application/octet-stream"))])
     assert r.status_code in (200, 400), (r.status_code, r.text[:200])
+
+
+def test_reuploading_reports_zero_new_plays(client):
+    rows = basic_rows(5)
+    first = client.post("/api/upload", files=upload_files(rows))
+    assert first.status_code == 200 and first.json()["plays_added"] == 5
+    second = client.post("/api/upload", files=upload_files(rows))
+    assert second.json()["plays_parsed"] == 5 and second.json()["plays_added"] == 0
+    more = client.post("/api/upload", files=upload_files(basic_rows(8)))
+    assert more.json()["plays_parsed"] == 8 and more.json()["plays_added"] == 3

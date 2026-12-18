@@ -213,7 +213,8 @@ async function upload(files, name) {
     // Without a login, a first upload starts a guest profile with its own session. Otherwise it merged into yours.
     if (r.new_profile) switchSession(await fetchApi("/api/me", { probe: true }).catch(() => null));
     else await dataChanged();
-    toast(`Read ${fmt(r.plays_parsed)} plays and ${fmt(r.playlist_tracks)} playlist tracks.`);
+    const dupes = r.plays_parsed - r.plays_added;
+    toast(`Added ${fmt(r.plays_added)} new plays${dupes > 0 ? ` (${fmt(dupes)} were already in)` : ""} and ${fmt(r.playlist_tracks)} playlist tracks.`);
     if (st) st.textContent = "";
     start();
     return true;

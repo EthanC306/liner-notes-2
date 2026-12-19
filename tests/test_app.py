@@ -197,7 +197,8 @@ def test_chat_needs_a_session_and_clean_input(client, demo, new_client):
                 [{"role": "user", "content": ""}], [{"role": "user", "content": 5}]):
         assert client.post("/api/chat", json={"messages": bad}).status_code == 422, bad
     r = client.post("/api/chat", json={"messages": ask})  # valid, but no Claude configured in tests
-    assert r.status_code == 200 and "ANTHROPIC_API_KEY" in r.json()["reply"]
+    assert r.status_code == 200
+    assert r.json() == {"reply": "Chat isn't available right now.", "actions": []}
 
 
 def test_local_scene_tags(client, user):

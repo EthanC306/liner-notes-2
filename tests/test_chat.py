@@ -90,9 +90,16 @@ def someone_else(new_client):
 
 
 # ---------- configuration and the request itself ----------
-def test_chat_without_claude(listener):
-    r = ask(listener, "What did I play most?")
-    assert r.status_code == 200 and "ANTHROPIC_API_KEY" in r.json()["reply"] and r.json()["actions"] == []
+def test_chat_without_claude(listener, monkeypatch, caplog):
+    monkeypatch.setattr(llm, "enabled", lambda: False)
+    question = "What did I play most?"
+    with caplog.at_level("INFO", logger="linernotes.chat"):
+        r = ask(listener, question)
+    assert r.status_code == 200
+    assert r.json() == {"reply": "Chat isn't available right now.", "actions": []}
+    (record,) = [entry for entry in caplog.records if entry.name == "linernotes.chat"]
+    assert "ANTHROPIC_API_KEY" in record.getMessage()
+    assert question not in record.getMessage()
 
 
 def test_request_shape(listener, claude):

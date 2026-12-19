@@ -436,7 +436,10 @@ has its metadata seeded). Without `ANTHROPIC_API_KEY`, the summary uses a templa
 similarity reasons instead of AI-written explanations. If a listener sends a question while chat is off, the
 chat panel says it isn't available.
 
-### Spotify: a plain error page after Connect
+### Spotify: troubleshooting Connect
+
+If Liner Notes says "Spotify connection isn't available right now," check the server logs for configuration
+guidance. The app does not show operator settings to listeners.
 
 If the address bar still says `accounts.spotify.com`, Spotify has not reached the app's callback. Check that
 `SPOTIFY_CLIENT_ID` is for the same Spotify Dashboard app as the redirect URI, and register the exact

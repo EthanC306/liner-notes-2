@@ -23,10 +23,11 @@ let sessionGen = 0;
 let bootedGen = -1;  // the sessionGen the app shell (header, filters, nav) was last built for
 let charts = [];
 
-function toast(msg) {
+function toast(msg, persistent = false) {
   const t = $("#toast");
   t.textContent = msg; t.hidden = false;
-  clearTimeout(toast.timer); toast.timer = setTimeout(() => (t.hidden = true), 3200);
+  clearTimeout(toast.timer);
+  toast.timer = persistent ? null : setTimeout(() => (t.hidden = true), 3200);
 }
 
 // ---------- Talking to the server ----------
@@ -55,6 +56,10 @@ async function fetchApi(path, { probe = false, headers = {}, ...init } = {}) {
   } catch {
     throw new ApiError("Couldn't reach Liner Notes. Check your connection and try again.", 0);
   }
+  return readApiResponse(res, gen, probe);
+}
+
+async function readApiResponse(res, gen, probe = false) {
   // The session ended on the server (it expired, or was ended from another device). Callers that expect a 401
   // pass `probe: true` and handle it themselves.
   if (res.status === 401 && me && gen === sessionGen && !probe) {
@@ -201,15 +206,65 @@ async function migrateLegacyKey() {
 
 // ---------- Upload / landing ----------
 
+const UPLOAD_TIMEOUT_MS = 5 * 60 * 1000;
+let uploadActive = false;
+
+// Only this endpoint needs XHR: fetch does not expose browser upload progress.
+function sendUpload(form, progress, gen) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    const networkError = () => reject(new ApiError("Couldn't reach Liner Notes. Check your connection and try again.", 0));
+    let lastReport = -Infinity;
+    xhr.upload.addEventListener("progress", (e) => {
+      const now = performance.now();
+      if (e.lengthComputable && e.total > 0 && now - lastReport >= 500) {
+        lastReport = now;
+        progress(`Uploading ${Math.min(100, Math.floor(100 * e.loaded / e.total))}%…`);
+      }
+    });
+    xhr.upload.addEventListener("load", () => progress("Reading your history…"));
+    xhr.addEventListener("error", networkError);
+    xhr.addEventListener("abort", networkError);
+    xhr.addEventListener("timeout", () => reject(new ApiError(
+      "The upload timed out. It may still finish on the server. Check your history before trying again.", 0)));
+    xhr.addEventListener("load", () => {
+      if (!xhr.status) { networkError(); return; }
+      const res = new Response([204, 205, 304].includes(xhr.status) ? null : xhr.responseText, { status: xhr.status, statusText: xhr.statusText,
+        headers: { "Content-Type": xhr.getResponseHeader("Content-Type") || "" } });
+      resolve(readApiResponse(res, gen));
+    });
+    xhr.open("POST", "/api/upload");
+    xhr.timeout = UPLOAD_TIMEOUT_MS;
+    xhr.setRequestHeader("X-Requested-With", "LinerNotes");
+    xhr.send(form);
+  });
+}
+
 // Used by the landing page, the import page and "Upload" on the You tab.
 async function upload(files, name) {
+  if (uploadActive) {
+    toast("An upload is already in progress.", true);
+    return false;
+  }
   const fd = new FormData();
   for (const f of files) fd.append("files", f);
   fd.append("name", name || "Listener");
-  toast("Reading your history…");
-  const st = $("#upload-status"); if (st) st.textContent = "Reading your history…";
+  uploadActive = true;
+  const gen = sessionGen;
+  const st = $("#upload-status");
+  let busyToast = null;
+  const update = (message, transient = false) => {
+    if (st) st.textContent = message;
+    if (!transient || !st?.getClientRects().length) {
+      toast(message, transient);
+      busyToast = transient ? message : null;
+    }
+  };
+  cache.clear();
   try {
-    const r = await api("/api/upload", { method: "POST", body: fd });
+    update("Uploading…", true);
+    const r = await sendUpload(fd, (message) => { if (gen === sessionGen) update(message, true); }, gen);
+    if (gen !== sessionGen) return false;
     // Without a login, a first upload starts a guest profile with its own session. Otherwise it merged into yours.
     if (r.new_profile) switchSession(await fetchApi("/api/me", { probe: true }).catch(() => null));
     else await dataChanged();
@@ -220,7 +275,14 @@ async function upload(files, name) {
     if (st) st.textContent = "";
     start();
     return true;
-  } catch (e) { toast(e.message); if (st) st.textContent = e.message; return false; }
+  } catch (e) {
+    if (gen === sessionGen) update(e.message);
+    return false;
+  } finally {
+    uploadActive = false;
+    const t = $("#toast");
+    if (!toast.timer && (t.textContent === busyToast || t.textContent === "An upload is already in progress.")) t.hidden = true;
+  }
 }
 
 function initLanding() {

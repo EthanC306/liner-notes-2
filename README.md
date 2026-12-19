@@ -306,6 +306,9 @@ without one. CI runs the full suite on both SQLite and Postgres for every change
 * **Uploading** the Spotify export, as the `.zip` or the JSON files inside it. Both the quick "Account data"
   export and the "Extended streaming history" are supported. Uploading again merges the new data and removes
   duplicates.
+  The page shows progress while sending the files, then says when it is reading them. If the request times out,
+  check your history before retrying: the server may still finish the import.
+
 * **Accounts:** sign up, log in, log out, log out everywhere, change your password, and reset a forgotten
   one. You can also upload as a guest and sign up afterwards to keep the data. **Delete everything** erases a
   profile.

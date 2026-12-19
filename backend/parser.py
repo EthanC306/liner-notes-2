@@ -171,11 +171,21 @@ def _iter_json_files(filename: str, data: bytes, budget: _Budget):
         raise damaged from None
 
 
+_SKIPPED_NAME_LIMIT = 20
+
+
+def _report_skipped(skipped: list[str] | None, name: str) -> None:
+    if skipped is not None and len(skipped) < _SKIPPED_NAME_LIMIT:
+        basename = name.replace("\\", "/").rsplit("/", 1)[-1]
+        skipped.append(clean_text(basename, 120) or "(unnamed file)")
+
+
 def parse_export(files: list[tuple[str, bytes]], skipped: list[str] | None = None):
     """Returns (plays, playlist_tracks, has_extended). Raises ExportError with a message for the user.
 
     In a multi-file upload, files that aren't .json or .zip (like Spotify's ReadMe PDF) and empty ones are left
-    out, and their names are appended to `skipped` if given. A single-file upload still gets the error.
+    out. Unreadable JSON is also left out, including inside a zip. A bounded list of omitted file names is appended
+    to `skipped` if given. An upload with no usable history or playlists still gets an error.
 
     Takes the files out of `files` as it reads them, so each raw file can be freed as soon as it's parsed instead
     of all of them staying in memory until the end. A full export is ~100 MB of JSON, and the small hosts this runs
@@ -187,13 +197,13 @@ def parse_export(files: list[tuple[str, bytes]], skipped: list[str] | None = Non
     while files:
         fname, raw = files.pop()
         if several and (not raw or not fname.lower().endswith((".json", ".zip"))):
-            if skipped is not None:
-                skipped.append(fname or "(unnamed file)")
+            _report_skipped(skipped, fname)
             continue
         for name, content in _iter_json_files(fname, raw, budget):
             try:
                 obj = json.loads(content, parse_constant=_reject_constant)
             except (ValueError, RecursionError):  # includes JSONDecodeError and UnicodeDecodeError
+                _report_skipped(skipped, name)
                 continue
             try:
                 _parse_one(name, obj, out, budget)

@@ -336,6 +336,8 @@ without one. CI runs the full suite on both SQLite and Postgres for every change
 * **Decades covers only part of a real upload.** Release years come from MusicBrainz, which allows one request
   per second. The app looks up only your 150 most-played tracks per upload, so Decades fills in over a few
   minutes and leaves out the rest.
+* **Unreadable JSON is reported.** If the rest of the upload is usable, Liner Notes imports it and reports
+  the skipped files so you can replace a damaged download. An upload with no usable data still fails.
 * **Skips need the extended history.** The quick "Account data" export has no skip data and covers only the last
   year, so the skip pages are empty until the "Extended streaming history" is uploaded. Spotify can take days or
   weeks to send that one.

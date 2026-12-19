@@ -214,8 +214,9 @@ async function upload(files, name) {
     if (r.new_profile) switchSession(await fetchApi("/api/me", { probe: true }).catch(() => null));
     else await dataChanged();
     const dupes = r.plays_parsed - r.plays_added;
-    const skipped = (r.skipped_files || []).length ? ` Skipped ${r.skipped_files.length} file(s) that weren't history: ${r.skipped_files.slice(0, 3).join(", ")}.` : "";
-    toast(`Added ${fmt(r.plays_added)} new plays${dupes > 0 ? ` (${fmt(dupes)} were already in)` : ""} and ${fmt(r.playlist_tracks)} playlist tracks.${skipped}`);
+    const skipped = (r.skipped_files || []).length ? ` Some files were skipped: ${r.skipped_files.slice(0, 3).join(", ")}.` : "";
+    const guest = r.new_profile && me?.is_guest ? " You're in as a guest. Create an account to save your stats." : "";
+    toast(`Added ${fmt(r.plays_added)} new plays${dupes > 0 ? ` (${fmt(dupes)} were already in)` : ""} and ${fmt(r.playlist_tracks)} playlist tracks.${skipped}${guest}`);
     if (st) st.textContent = "";
     start();
     return true;
@@ -231,7 +232,7 @@ function initLanding() {
   $("#start-upload").addEventListener("click", () => $("#guest-files").click());
   $("#guest-files").addEventListener("change", (ev) => {
     const files = [...ev.target.files]; ev.target.value = "";
-    if (files.length) upload(files).then((ok) => { if (ok && me?.is_guest) toast("You're in as a guest. Create an account to save your stats."); });
+    if (files.length) upload(files);
   });
   // Account buttons: the landing corner, the demo's Sign up, and the logged-in corner.
   $("#login-btn").addEventListener("click", () => openAuth("login"));
